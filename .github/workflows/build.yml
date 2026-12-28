@@ -24,8 +24,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build EXE with PyInstaller
+        shell: cmd
         run: |
           pyinstaller --onefile --windowed --name SCI_Bot ^
+            --hidden-import llm_extract ^
             --hidden-import selenium ^
             --hidden-import selenium.webdriver ^
             --hidden-import selenium.webdriver.chrome.service ^
