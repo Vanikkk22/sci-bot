@@ -472,4 +472,354 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                     filled += 1
                     log_cb(f"✅ Соавтор введён через JS: {coauthor}")
                 except Exception as e2:
-                    log_cb(f"⚠ Соавтор (
+                    log_cb(f"⚠ Соавтор (JS): {e2}")
+        else:
+            log_cb("⚠ Соавтор не извлечён")
+
+        # Журнал
+        journal = data.get("journal", "")
+        if journal:
+            journal_done = False
+            try:
+                el = find_visible_field(driver, "element-edit-periodical-id")
+                if el is None:
+                    raise RuntimeError("видимое поле не найдено")
+                el.click()
+                try:
+                    el.clear()
+                except Exception:
+                    el.send_keys(Keys.CONTROL, "a")
+                    el.send_keys(Keys.DELETE)
+                el.send_keys(journal)
+                time.sleep(2.0)
+                if try_select_suggestion(driver, journal):
+                    log_cb(f"✅ Журнал выбран из справочника: {journal}")
+                    journal_done = True
+                else:
+                    el.send_keys(Keys.ENTER)
+                    log_cb("ℹ Журнал не найден в подсказках — пробую свободную форму")
+            except Exception as e:
+                log_cb(f"⚠ Журнал (автодополнение): {e}")
+            if not journal_done:
+                try:
+                    toggle = driver.find_element(By.CSS_SELECTOR, ".b-periodical-info-toggle")
+                    if toggle.is_displayed():
+                        toggle.click()
+                        time.sleep(0.7)
+                    js_set_value(driver, "#edit-periodicalInfo", journal)
+                    filled += 1
+                    log_cb(f"✅ Журнал (свободная форма): {journal}")
+                except Exception as e:
+                    log_cb(f"⚠ Журнал (свободная форма): {e}")
+            else:
+                filled += 1
+
+        # Рубрика SCI
+        try:
+            sel_el = driver.find_element(By.ID, "edit-sci")
+            Select(sel_el).select_by_value(data.get("sci_value", "35"))
+            filled += 1
+            log_cb(f"✅ Рубрика SCI: {data.get('sci_name') or 'Психология'} ({data.get('sci_value', '35')})")
+        except Exception as e:
+            log_cb(f"⚠ Рубрика SCI: {e}")
+
+        # Ключевые фразы
+        try:
+            keywords = data.get("keywords", [])
+            if keywords:
+                val = ", ".join(keywords)
+                el = find_visible_field(driver, "element-edit-tags")
+                if el is not None:
+                    el.click()
+                    try:
+                        el.clear()
+                    except Exception:
+                        el.send_keys(Keys.CONTROL, "a")
+                        el.send_keys(Keys.DELETE)
+                    el.send_keys(val)
+                    time.sleep(0.5)
+                else:
+                    js_set_value(driver, "#edit-tags", val)
+                filled += 1
+                log_cb(f"✅ Ключевые фразы: {len(keywords)} шт.")
+            else:
+                log_cb("⚠ Ключевые фразы пустые")
+        except Exception as e:
+            log_cb(f"⚠ Ключевые фразы: {e}")
+
+        # УДК
+        try:
+            udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
+            if udk_list:
+                js_set_value(driver, "#edit-udk", ", ".join(udk_list))
+                for code in udk_list:
+                    try:
+                        el = find_visible_field(driver, "element-edit-udk")
+                        if el is None:
+                            break
+                        el.click()
+                        el.send_keys(Keys.CONTROL, "a")
+                        el.send_keys(Keys.DELETE)
+                        el.send_keys(code)
+                        time.sleep(1.2)
+                        if try_select_suggestion(driver, code):
+                            log_cb(f"  • УДК {code} — выбран из подсказок")
+                        else:
+                            el.send_keys(Keys.ENTER)
+                            log_cb(f"  • УДК {code} — введён вручную (Enter)")
+                        time.sleep(0.4)
+                    except Exception as e:
+                        log_cb(f"  • УДК {code}: {e}")
+                filled += 1
+                log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
+            else:
+                log_cb("⚠ УДК не извлечён из PDF")
+        except Exception as e:
+            log_cb(f"⚠ УДК: {e}")
+
+        # Префикс DOI
+        try:
+            if data.get("doi_prefix"):
+                el = driver.find_element(By.ID, "edit-uri")
+                if el.is_displayed():
+                    set_input(el, data["doi_prefix"])
+                    filled += 1
+                    log_cb(f"✅ Префикс DOI: {data['doi_prefix']}")
+        except Exception as e:
+            log_cb(f"⚠ Префикс DOI: {e}")
+
+        # Библиогр. запись
+        try:
+            if data.get("biblio"):
+                ok = js_set_value(driver, "#edit-biblio", data["biblio"])
+                if ok:
+                    filled += 1
+                    log_cb(f"✅ Библиогр. запись (JS): {data['biblio'][:100]}…")
+                else:
+                    log_cb("⚠ Поле «Библиогр. запись» не найдено")
+        except Exception as e:
+            log_cb(f"⚠ Библиогр. запись: {e}")
+
+        log_cb("")
+        log_cb(f"Итого заполнено: {filled} / {total}")
+        if filled > 0:
+            log_cb("✅ Готово. Проверьте поля и нажмите «Сохранить» вручную.")
+        else:
+            log_cb("⚠ Ни одно поле не заполнено. Проверьте URL/форму.")
+
+        messagebox.showinfo(
+            "Готово",
+            f"Заполнено полей: {filled} / {total}.\n\n"
+            "Проверьте всё в браузере и сохраните форму вручную.\n\n"
+            "Нажмите ОК, чтобы закрыть браузер.",
+        )
+    except Exception as e:
+        log_cb(f"❌ Ошибка: {e}")
+        messagebox.showerror("Ошибка", str(e))
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        done_cb()
+
+
+# ============================================================
+# GUI
+# ============================================================
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("SCI Bot — загрузка статьи")
+        self.geometry("820x700")
+        self.minsize(640, 480)
+        self.settings = load_settings()
+        self.llm_settings = load_llm_settings()
+
+        tk.Label(self, text="PDF статьи:").pack(anchor="w", padx=10, pady=(10, 0))
+        frm = tk.Frame(self)
+        frm.pack(fill="x", padx=10)
+        self.pdf_var = tk.StringVar()
+        tk.Entry(frm, textvariable=self.pdf_var).pack(side="left", fill="x", expand=True)
+        tk.Button(frm, text="Выбрать…", command=self.pick_pdf).pack(side="left", padx=5)
+
+        tk.Label(self, text="URL формы «Загрузка статьи: шаг 2»:").pack(anchor="w", padx=10, pady=(10, 0))
+        self.url_var = tk.StringVar(value=self.settings.get("form_url", ""))
+        tk.Entry(self, textvariable=self.url_var).pack(fill="x", padx=10)
+
+        row = tk.Frame(self)
+        row.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Button(row, text="⚙ Настройки ИИ", command=self.open_llm_settings).pack(side="left")
+        self.llm_label = tk.Label(row, text="", fg="#555")
+        self.llm_label.pack(side="left", padx=10)
+        self._update_llm_label()
+
+        self.btn = tk.Button(
+            self, text="▶  Заполнить форму",
+            command=self.run, bg="#2e7d32", fg="white",
+            activebackground="#1b5e20", activeforeground="white",
+            height=2, font=("Arial", 11, "bold"),
+        )
+        self.btn.pack(fill="x", padx=10, pady=10)
+
+        tk.Label(self, text="Лог:").pack(anchor="w", padx=10)
+        self.log = scrolledtext.ScrolledText(
+            self, height=22, state="disabled", font=("Consolas", 10), wrap="word"
+        )
+        self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    def _update_llm_label(self):
+        if self.llm_settings.get("llm_enabled") and self.llm_settings.get("llm_api_key"):
+            self.llm_label.config(
+                text=f"LLM: включена ({self.llm_settings['llm_model']})",
+                fg="#2e7d32",
+            )
+        else:
+            self.llm_label.config(text="LLM: выключена (regex-парсер)", fg="#a00")
+
+    def open_llm_settings(self):
+        win = tk.Toplevel(self)
+        win.title("Настройки ИИ")
+        win.geometry("580x340")
+        win.transient(self)
+
+        tk.Label(win, text="Base URL:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        url_var = tk.StringVar(value=self.llm_settings.get("llm_base_url", ""))
+        tk.Entry(win, textvariable=url_var, width=55).grid(row=0, column=1, padx=8)
+
+        tk.Label(win, text="Модель:").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        model_var = tk.StringVar(value=self.llm_settings.get("llm_model", ""))
+        tk.Entry(win, textvariable=model_var, width=55).grid(row=1, column=1, padx=8)
+
+        tk.Label(win, text="API-ключ:").grid(row=2, column=0, sticky="w", padx=8, pady=6)
+        key_var = tk.StringVar(value=self.llm_settings.get("llm_api_key", ""))
+        tk.Entry(win, textvariable=key_var, width=55, show="*").grid(row=2, column=1, padx=8)
+
+        en_var = tk.BooleanVar(value=self.llm_settings.get("llm_enabled", False))
+        tk.Checkbutton(win, text="Использовать LLM для извлечения", variable=en_var).grid(
+            row=3, column=1, sticky="w", padx=8, pady=6
+        )
+        cache_var = tk.BooleanVar(value=self.llm_settings.get("llm_use_cache", True))
+        tk.Checkbutton(win, text="Кэшировать результат (<pdf>.llm.json)", variable=cache_var).grid(
+            row=4, column=1, sticky="w", padx=8
+        )
+
+        hint = (
+            "GigaChat AI Studio:\n"
+            "  Base URL: https://api.aistudio.giga.chat/v1\n"
+            "  Модель:   GigaChat-4-37B-A4B (или GigaChat-4-708B-A41B)\n\n"
+            "OpenAI: https://api.openai.com/v1, модель gpt-4o-mini\n"
+            "Ollama: http://localhost:11434/v1, модель qwen2.5:7b"
+        )
+        tk.Label(win, text=hint, justify="left", fg="#555").grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=8
+        )
+
+        def save_and_close():
+            self.llm_settings = {
+                "llm_enabled": en_var.get(),
+                "llm_model": model_var.get().strip(),
+                "llm_base_url": url_var.get().strip(),
+                "llm_api_key": key_var.get().strip(),
+                "llm_use_cache": cache_var.get(),
+            }
+            save_llm_settings(self.llm_settings)
+            self._update_llm_label()
+            win.destroy()
+
+        tk.Button(win, text="Сохранить", command=save_and_close, bg="#2e7d32", fg="white").grid(
+            row=6, column=1, sticky="e", padx=8, pady=8
+        )
+
+    def pick_pdf(self):
+        p = filedialog.askopenfilename(
+            title="Выберите PDF статьи",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if p:
+            self.pdf_var.set(p)
+
+    def log_write(self, msg: str):
+        self.after(0, self._log_write_ui, msg)
+
+    def _log_write_ui(self, msg: str):
+        self.log.config(state="normal")
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def run(self):
+        pdf = self.pdf_var.get().strip()
+        url = self.url_var.get().strip()
+        if not pdf or not Path(pdf).exists():
+            messagebox.showerror("Ошибка", "Выберите PDF-файл")
+            return
+        if not url:
+            messagebox.showerror("Ошибка", "Укажите URL формы")
+            return
+        save_settings({"form_url": url})
+        self.btn.config(state="disabled")
+        threading.Thread(target=self._worker, args=(pdf, url), daemon=True).start()
+
+    def _worker(self, pdf: str, url: str):
+        try:
+            data = self._extract_data(pdf)
+            if data is None:
+                self.after(0, lambda: self.btn.config(state="normal"))
+                return
+            self.log_write("=== Извлечённые поля ===")
+            for k, v in data.items():
+                v_str = ", ".join(v) if isinstance(v, list) else str(v)
+                preview = v_str[:200] + ("…" if len(v_str) > 200 else "")
+                self.log_write(f"{k}: {preview}")
+            self.log_write("")
+            self.log_write("=== Заполнение формы ===")
+            fill_site(
+                url,
+                data,
+                self.log_write,
+                lambda: self.after(0, lambda: self.btn.config(state="normal")),
+            )
+        except Exception as e:
+            self.log_write(f"❌ Ошибка: {e}")
+            self.after(0, lambda: self.btn.config(state="normal"))
+
+    def _extract_data(self, pdf: str):
+        if self.llm_settings.get("llm_enabled"):
+            try:
+                api_key = self.llm_settings.get("llm_api_key") or ""
+                model = self.llm_settings.get("llm_model") or "GigaChat-4-37B-A4B"
+                base_url = self.llm_settings.get("llm_base_url") or None
+                if not api_key and base_url and "localhost" not in base_url:
+                    self.log_write("⚠ LLM включена, но не задан API-ключ — перехожу на regex")
+                else:
+                    self.log_write("🤖 Извлекаю данные через LLM…")
+                    llm_raw, err = llm_extract.extract_llm_cached(
+                        pdf_path=pdf,
+                        model=model,
+                        base_url=base_url,
+                        api_key=api_key,
+                        max_pages=6,
+                        use_cache=self.llm_settings.get("llm_use_cache", True),
+                    )
+                    if llm_raw:
+                        data = llm_extract.to_legacy_fields(llm_raw)
+                        data["_source"] = "LLM"
+                        self.log_write("✅ LLM вернула данные")
+                        return data
+                    self.log_write(f"⚠ LLM не сработала: {err}")
+            except Exception as e:
+                self.log_write(f"⚠ Ошибка LLM: {e}")
+        try:
+            data = parse_pdf(pdf)
+            data["_source"] = "regex"
+            self.log_write("ℹ Использован regex-парсер")
+            return data
+        except Exception as e:
+            messagebox.showerror("Ошибка PDF", str(e))
+            return None
+
+
+if __name__ == "__main__":
+    App().mainloop()
