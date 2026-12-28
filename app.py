@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import tkinter as tk
+from collections import defaultdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 
@@ -57,7 +58,7 @@ def _clean(s: str) -> str:
 
 
 def _join_lines(lines) -> str:
-    """Склеивает строки, корректно убирая переносы слов через дефис."""
+    """Склеивает строки, убирая переносы слов через дефис."""
     out = []
     for line in lines:
         s = line.strip()
@@ -70,30 +71,57 @@ def _join_lines(lines) -> str:
     return _clean(" ".join(out))
 
 
-def extract_columns(page):
-    """Делит страницу на левую и правую колонки через layout=True."""
+def split_columns(page):
+    """
+    Разделяет страницу на левую/правую колонки по x-координате слов.
+    Возвращает (left_text, right_text).
+    """
     try:
-        layout = page.extract_text(layout=True) or ""
+        words = page.extract_words()
     except Exception:
         return "", ""
-    left, right = [], []
-    for raw_line in layout.splitlines():
-        if not raw_line.strip():
-            continue
-        # Большой горизонтальный зазор = граница колонок
-        parts = re.split(r"\s{3,}", raw_line.strip("\n"))
-        parts = [p.strip() for p in parts if p.strip()]
-        if len(parts) >= 2:
-            left.append(parts[0])
-            right.append(" ".join(parts[1:]))
-    return "\n".join(left), "\n".join(right)
+    if not words:
+        return "", ""
+
+    mid = page.width / 2
+    lines_map = defaultdict(list)
+    for w in words:
+        top_key = round(w["top"] / 3) * 3
+        lines_map[top_key].append(w)
+
+    left_lines = []
+    right_lines = []
+    for top in sorted(lines_map):
+        line_words = sorted(lines_map[top], key=lambda w: w["x0"])
+        left_part = [w for w in line_words if (w["x0"] + w["x1"]) / 2 < mid]
+        right_part = [w for w in line_words if (w["x0"] + w["x1"]) / 2 >= mid]
+        if left_part:
+            left_lines.append(" ".join(w["text"] for w in left_part))
+        if right_part:
+            right_lines.append(" ".join(w["text"] for w in right_part))
+
+    return "\n".join(left_lines), "\n".join(right_lines)
+
+
+def _stop_at_markers(text: str) -> str:
+    """Обрезает текст по маркерам конца секции (©, Для цитирования и т.п.)."""
+    markers = [
+        r"\s+©",
+        r"\s+Для цитирования",
+        r"\s+Статья доступна",
+        r"\s+CC BY",
+        r"\s+Creative Commons",
+    ]
+    for pat in markers:
+        text = re.split(pat, text, maxsplit=1)[0]
+    return text
 
 
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
         page0 = pdf.pages[0]
         text = page0.extract_text() or ""
-        left_col, right_col = extract_columns(page0)
+        left_col, right_col = split_columns(page0)
 
     data = {}
 
@@ -153,30 +181,50 @@ def parse_pdf(pdf_path: str) -> dict:
     if matches:
         data["author_full"] = matches[-1].strip()
 
-    # Аннотация: сначала из левой колонки, потом fallback по всему тексту
+    # --- Аннотация: из левой колонки ---
     abstract = ""
     m = re.search(r"Аннотация\s*\n(.+)", left_col, re.DOTALL)
     if m:
-        abstract = _join_lines(m.group(1).splitlines())
+        candidate = _stop_at_markers(m.group(1))
+        candidate = _join_lines(candidate.splitlines())
+        if candidate and "Ключевые слова" not in candidate and len(candidate) > 50:
+            abstract = candidate
+    # Fallback: из полного текста (для одноколоночных PDF)
     if not abstract:
-        m = re.search(r"Аннотация\s*\n(.+?)\n\s*Ключевые слова", text, re.DOTALL)
+        m = re.search(
+            r"Аннотация\s*\n(.+?)(?:\n\s*Ключевые слова|\Z)",
+            text,
+            re.DOTALL,
+        )
         if m:
-            abstract = _join_lines(m.group(1).splitlines())
+            candidate = _stop_at_markers(m.group(1))
+            candidate = _join_lines(candidate.splitlines())
+            if candidate and "Ключевые слова" not in candidate and len(candidate) > 50:
+                abstract = candidate
     data["abstract"] = abstract
 
-    # Ключевые слова: сначала из правой колонки
+    # --- Ключевые слова: из правой колонки ---
+    def _parse_keywords(raw: str):
+        raw = _stop_at_markers(raw)
+        raw = _join_lines(raw.splitlines())
+        return [w.strip() for w in re.split(r"\s*,\s*", raw) if w.strip()]
+
     keywords = []
     m = re.search(r"Ключевые слова\s*\n(.+)", right_col, re.DOTALL)
     if m:
-        kw_text = _join_lines(m.group(1).splitlines())
-        keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+        kw_list = _parse_keywords(m.group(1))
+        if kw_list and all(len(k) < 80 for k in kw_list):
+            keywords = kw_list
     if not keywords:
         m = re.search(
-            r"Ключевые слова\s*\n(.+?)\n\s*Для цитирования", text, re.DOTALL
+            r"Ключевые слова\s*\n(.+?)(?:\n\s*Для цитирования|\Z)",
+            text,
+            re.DOTALL,
         )
         if m:
-            kw_text = _join_lines(m.group(1).splitlines())
-            keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+            kw_list = _parse_keywords(m.group(1))
+            if kw_list and all(len(k) < 80 for k in kw_list):
+                keywords = kw_list
     data["keywords"] = keywords
 
     data["language"] = "русский" if "Аннотация" in text else "английский"
@@ -280,7 +328,6 @@ def find_visible_field(driver, container_id: str):
             ".b-fieldautocomplete__input, .selectize-input, .selectize-input input, .b-tags-field input",
         )
     )
-
     for el in candidates:
         try:
             if el.is_displayed() and el.is_enabled():
@@ -311,7 +358,6 @@ def try_select_suggestion(driver, text: str) -> bool:
         except Exception:
             continue
 
-    # JS fallback: клик по видимому элементу-подсказке с нужным текстом
     js = r"""
     return (function(txt) {
         const nodes = Array.from(document.querySelectorAll('div,li,span,a,button'));
@@ -365,7 +411,6 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 
         wait = WebDriverWait(driver, 15)
 
-        # Принять правила
         try:
             rules_btn = driver.find_element(
                 By.CSS_SELECTOR, ".b-form-article-edit-rules .btn-primary"
@@ -479,9 +524,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 
             if not journal_done:
                 try:
-                    toggle = driver.find_element(
-                        By.CSS_SELECTOR, ".b-periodical-info-toggle"
-                    )
+                    toggle = driver.find_element(By.CSS_SELECTOR, ".b-periodical-info-toggle")
                     if toggle.is_displayed():
                         toggle.click()
                         time.sleep(0.7)
@@ -569,7 +612,6 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                     except Exception as e:
                         log_cb(f"  • УДК {code}: {e}")
 
-                # Страховка: пишем в исходную textarea, чтобы значение ушло в POST
                 try:
                     js_set_value(driver, "#edit-udk", ", ".join(udk_list))
                 except Exception:
@@ -592,7 +634,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Префикс DOI: {e}")
 
-        # Библиографическая запись — через JS, чтобы не ловить not interactable
+        # Библиографическая запись (через JS)
         try:
             if data.get("biblio"):
                 ok = js_set_value(driver, "#edit-biblio", data["biblio"])
@@ -696,30 +738,4 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка", "Укажите URL формы")
             return
 
-        self.settings["form_url"] = url
-        save_settings(self.settings)
-
-        try:
-            data = parse_pdf(pdf)
-        except Exception as e:
-            messagebox.showerror("Ошибка PDF", str(e))
-            return
-
-        self.log_write("=== Извлечённые поля ===")
-        for k, v in data.items():
-            v_str = ", ".join(v) if isinstance(v, list) else str(v)
-            preview = v_str[:200] + ("…" if len(v_str) > 200 else "")
-            self.log_write(f"{k}: {preview}")
-        self.log_write("")
-        self.log_write("=== Заполнение формы ===")
-
-        self.btn.config(state="disabled")
-        threading.Thread(
-            target=fill_site,
-            args=(url, data, self.log_write, lambda: self.btn.config(state="normal")),
-            daemon=True,
-        ).start()
-
-
-if __name__ == "__main__":
-    App().mainloop()
+       
