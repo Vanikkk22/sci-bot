@@ -10,7 +10,6 @@ import re
 import threading
 import time
 import tkinter as tk
-from collections import defaultdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 
@@ -18,10 +17,7 @@ import pdfplumber
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.webdriver import WebDriver as ChromeWebDriver
-from selenium.common.exceptions import (
-    NoSuchElementException,
-    StaleElementReferenceException,
-)
+from selenium.common.exceptions import NoSuchElementException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
@@ -92,19 +88,6 @@ def save_llm_settings(d: dict):
 # ============================================================
 def _clean(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
-
-
-def _join_lines(lines) -> str:
-    out = []
-    for line in lines:
-        s = line.strip()
-        if not s:
-            continue
-        if out and out[-1].endswith("-") and s and (s[0].islower() or s[0].isdigit()):
-            out[-1] = out[-1][:-1] + s
-        else:
-            out.append(s)
-    return _clean(" ".join(out))
 
 
 def parse_pdf(pdf_path: str) -> dict:
@@ -206,131 +189,209 @@ def js_set_value(driver, selector: str, value: str) -> bool:
     return bool(driver.execute_script(script, selector, value))
 
 
-def fill_toastui_js(driver, textarea_id: str, value: str) -> str:
+def fill_toastui(driver, textarea_id: str, value: str) -> str:
     """
-    Заполняет редактор Toast UI (ProseMirror) через JS:
-    1) ищет экземпляр Toast UI и вызывает setMarkdown/setHTML;
-    2) иначе фокусирует .ProseMirror и вставляет текст через execCommand / paste;
-    3) синхронизирует скрытую textarea.
+    Заполняет редактор Toast UI Editor (ProseMirror) на sci.ru.
+    1) Пытается через Toast UI API (setHTML / setMarkdown) или jQuery-данные.
+    2) Строго нацеливается на видимый .toastui-editor-ww-container .ProseMirror.
+    3) Если после JS текст в видимом редакторе не появился — нативно вводит через Selenium.
+    4) Синхронизирует скрытую textarea.
     """
-    script = r"""
+    method = "not-found"
+
+    res = driver.execute_script(r"""
     return (function(taId, val) {
         const ta = document.getElementById(taId);
-        if (!ta) return 'textarea-not-found';
+        if (!ta) return {method: 'textarea-not-found'};
 
+        const wys = document.getElementById(taId + '-wysiwyg');
         const group = ta.closest('.form-item') || ta.parentElement;
-        let ui = group ? group.querySelector('.toastui-editor-defaultUI') : null;
-        if (!ui) {
-            const all = document.querySelectorAll('.toastui-editor-defaultUI');
-            for (const u of all) {
-                if (u.offsetParent !== null) {
-                    // выбираем ближайший к нашей textarea
-                    const r1 = ta.getBoundingClientRect();
-                    const r2 = u.getBoundingClientRect();
-                    if (Math.abs(r2.top - r1.top) < 400) { ui = u; break; }
-                }
+        const ui = (wys ? wys.querySelector('.toastui-editor-defaultUI') : null) ||
+                   (group ? group.querySelector('.toastui-editor-defaultUI') : null);
+
+        let inst = null;
+        const candidates = [wys, ui, ta].filter(Boolean);
+
+        if (window.toastui && toastui.Editor && typeof toastui.Editor.getInstance === 'function') {
+            for (const c of candidates) {
+                try {
+                    const x = toastui.Editor.getInstance(c);
+                    if (x && (typeof x.setHTML === 'function' || typeof x.setMarkdown === 'function')) {
+                        inst = x; break;
+                    }
+                } catch(e) {}
             }
         }
 
-        // 1) Попытка через API экземпляра Toast UI
-        let inst = null;
-        const nodes = [ta, ui, group].filter(Boolean);
-        for (const n of nodes) {
-            for (const prop of ['toastuiEditor', '__toastuiEditor', 'editor']) {
-                if (n[prop] && (typeof n[prop].setMarkdown === 'function' || typeof n[prop].setHTML === 'function')) {
-                    inst = n[prop];
-                    break;
-                }
-            }
-            if (inst) break;
-            if (window.jQuery && jQuery._data) {
+        if (!inst && window.jQuery) {
+            for (const c of candidates) {
                 try {
-                    const d = jQuery._data(n);
-                    if (d) {
-                        for (const k in d) {
-                            const v = d[k];
-                            if (v && (typeof v.setMarkdown === 'function' || typeof v.setHTML === 'function')) {
+                    const data = jQuery._data(c);
+                    if (data) {
+                        for (const k in data) {
+                            const v = data[k];
+                            if (!v) continue;
+                            if (typeof v.setHTML === 'function' || typeof v.setMarkdown === 'function') {
                                 inst = v; break;
                             }
-                            if (v && v.editor && (typeof v.editor.setMarkdown === 'function' || typeof v.editor.setHTML === 'function')) {
+                            if (v.editor && (typeof v.editor.setHTML === 'function' || typeof v.editor.setMarkdown === 'function')) {
                                 inst = v.editor; break;
+                            }
+                            if (v.instance && (typeof v.instance.setHTML === 'function' || typeof v.instance.setMarkdown === 'function')) {
+                                inst = v.instance; break;
                             }
                         }
                     }
                 } catch(e) {}
+                if (inst) break;
             }
-            if (inst) break;
         }
 
-        let method = '';
+        if (!inst) {
+            for (const c of candidates) {
+                for (const prop of ['__toastuiEditor', 'toastuiEditor', 'editor', 'instance']) {
+                    const v = c[prop];
+                    if (v && (typeof v.setHTML === 'function' || typeof v.setMarkdown === 'function')) {
+                        inst = v; break;
+                    }
+                    if (v && v.editor && (typeof v.editor.setHTML === 'function' || typeof v.editor.setMarkdown === 'function')) {
+                        inst = v.editor; break;
+                    }
+                }
+                if (inst) break;
+            }
+        }
+
         if (inst) {
             try {
-                if (typeof inst.setMarkdown === 'function') {
+                const safe = val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                const html = safe.split(/\n+/).map(p => '<p>' + p + '</p>').join('');
+                if (typeof inst.setHTML === 'function') {
+                    inst.setHTML(html);
+                    ta.value = (typeof inst.getMarkdown === 'function') ? inst.getMarkdown() : val;
+                    ta.dispatchEvent(new Event('input', {bubbles: true}));
+                    ta.dispatchEvent(new Event('change', {bubbles: true}));
+                    ta.dispatchEvent(new Event('blur', {bubbles: true}));
+                    if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+                    return {method: 'toastui-api-setHTML'};
+                } else if (typeof inst.setMarkdown === 'function') {
                     inst.setMarkdown(val);
-                    method = 'toastui-instance-setMarkdown';
-                } else if (typeof inst.setHTML === 'function') {
-                    inst.setHTML(val);
-                    method = 'toastui-instance-setHTML';
+                    ta.value = (typeof inst.getMarkdown === 'function') ? inst.getMarkdown() : val;
+                    ta.dispatchEvent(new Event('input', {bubbles: true}));
+                    ta.dispatchEvent(new Event('change', {bubbles: true}));
+                    ta.dispatchEvent(new Event('blur', {bubbles: true}));
+                    if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+                    return {method: 'toastui-api-setMarkdown'};
                 }
             } catch(e) {}
         }
 
-        // 2) ProseMirror через focus + execCommand / paste
-        if (!method) {
-            let ce = null;
-            if (ui) {
-                ce = ui.querySelector('.toastui-editor-ww-container .ProseMirror[contenteditable="true"], .ProseMirror[contenteditable="true"], .toastui-editor-contents [contenteditable="true"]');
-            }
-            if (!ce && group) {
-                ce = group.querySelector('.toastui-editor-ww-container .ProseMirror[contenteditable="true"], .ProseMirror[contenteditable="true"], [contenteditable="true"]');
-            }
-            if (ce) {
-                ce.focus();
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(ce);
-                sel.removeAllRanges();
-                sel.addRange(range);
+        // Явно берём ww-container ProseMirror (видимый WYSIWYG), а не md-container
+        const wwCe = ui ? ui.querySelector('.toastui-editor-ww-container .ProseMirror[contenteditable="true"]') : null;
+        const mdCe = ui ? ui.querySelector('.toastui-editor-md-container .ProseMirror[contenteditable="true"]') : null;
+        const ce = wwCe || mdCe;
 
-                let inserted = false;
+        if (ce) {
+            ce.focus();
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(ce);
+            sel.removeAllRanges();
+            sel.addRange(range);
+
+            let ok = false;
+            try {
+                document.execCommand('delete', false, null);
+                ok = document.execCommand('insertText', false, val);
+            } catch(e) {}
+
+            if (!ok || !ce.innerText || ce.innerText.trim().length < 5) {
                 try {
-                    document.execCommand('delete', false, null);
-                    inserted = document.execCommand('insertText', false, val);
-                } catch(e) {}
-
-                if (!inserted || !ce.innerText.trim()) {
+                    const dt = new DataTransfer();
+                    dt.setData('text/plain', val);
+                    const ev = new ClipboardEvent('paste', {
+                        bubbles: true,
+                        cancelable: true,
+                        clipboardData: dt
+                    });
+                    ce.dispatchEvent(ev);
+                } catch(e) {
                     try {
-                        const dt = new DataTransfer();
-                        dt.setData('text/plain', val);
-                        const ev = new Event('paste', {bubbles: true, cancelable: true});
-                        Object.defineProperty(ev, 'clipboardData', {value: dt});
-                        ce.dispatchEvent(ev);
-                        inserted = true;
-                    } catch(e) {}
-                }
-
-                if (inserted) {
-                    method = 'prosemirror-js';
+                        const ev2 = new Event('paste', {bubbles: true, cancelable: true});
+                        const dt2 = new DataTransfer();
+                        dt2.setData('text/plain', val);
+                        Object.defineProperty(ev2, 'clipboardData', {value: dt2});
+                        ce.dispatchEvent(ev2);
+                    } catch(e2) {}
                 }
             }
+
+            ta.value = val;
+            ta.dispatchEvent(new Event('input', {bubbles: true}));
+            ta.dispatchEvent(new Event('change', {bubbles: true}));
+            ta.dispatchEvent(new Event('blur', {bubbles: true}));
+            if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+            return {method: wwCe ? 'prosemirror-ww-js' : 'prosemirror-md-js'};
         }
 
-        // 3) Синхронизация textarea
-        try { ta.value = val; } catch(e) {}
-
-        if (!method) {
-            method = 'textarea-fallback';
-        }
-
+        ta.value = val;
         ta.dispatchEvent(new Event('input', {bubbles: true}));
         ta.dispatchEvent(new Event('change', {bubbles: true}));
-        ta.dispatchEvent(new Event('blur', {bubbles: true}));
         if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
-
-        return method;
+        return {method: 'textarea-fallback'};
     })(arguments[0], arguments[1])
-    """
-    return driver.execute_script(script, textarea_id, value)
+    """, textarea_id, value)
+
+    if isinstance(res, dict):
+        method = res.get("method", "unknown")
+    else:
+        method = str(res)
+
+    # Проверяем, попал ли текст в видимый ww-container
+    check = driver.execute_script(r"""
+    return (function(taId) {
+        const ta = document.getElementById(taId);
+        const wys = document.getElementById(taId + '-wysiwyg');
+        const ww = wys ? wys.querySelector('.toastui-editor-ww-container .ProseMirror') : null;
+        const md = wys ? wys.querySelector('.toastui-editor-md-container .ProseMirror') : null;
+        const wwText = ww ? (ww.innerText || '').trim() : '';
+        const mdText = md ? (md.innerText || '').trim() : '';
+        return {
+            wwLen: wwText.length,
+            mdLen: mdText.length,
+            taLen: ta ? (ta.value || '').trim().length : 0,
+            wwVisible: ww ? !!(ww.offsetWidth || ww.offsetHeight || ww.getClientRects().length) : false
+        };
+    })(arguments[0])
+    """, textarea_id)
+
+    need_fallback = False
+    if isinstance(check, dict):
+        if check.get("wwVisible") and check.get("wwLen", 0) < 5:
+            need_fallback = True
+        elif not check.get("wwVisible") and check.get("wwLen", 0) < 5 and check.get("mdLen", 0) < 5:
+            need_fallback = True
+
+    if need_fallback:
+        try:
+            ww_el = driver.find_element(
+                By.CSS_SELECTOR,
+                f"#{textarea_id}-wysiwyg .toastui-editor-ww-container .ProseMirror"
+            )
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", ww_el)
+            time.sleep(0.2)
+            ww_el.click()
+            time.sleep(0.2)
+            ww_el.send_keys(Keys.CONTROL, "a")
+            ww_el.send_keys(Keys.DELETE)
+            ww_el.send_keys(value)
+            time.sleep(0.4)
+            js_set_value(driver, f"#{textarea_id}", value)
+            method = "toastui-ww-selenium"
+        except Exception as e:
+            method = f"{method} + selenium-fallback-failed ({e})"
+
+    return method
 
 
 def set_input_selenium(driver, element_id: str, value: str):
@@ -469,11 +530,11 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
-        # Аннотация (Toast UI)
+        # Аннотация (Toast UI — строго ww-container ProseMirror)
         try:
             abs_val = (data.get("abstract") or "").strip()
             if abs_val:
-                method = fill_toastui_js(driver, "edit-description", abs_val)
+                method = fill_toastui(driver, "edit-description", abs_val)
                 filled += 1
                 log_cb(f"✅ Аннотация заполнена ({method})")
             else:
