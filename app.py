@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os
-import sys
-
-if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")
-if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+"""
+SCI Bot — загрузка научной статьи на sci.ru (форма «Загрузка статьи: шаг 2»).
+"""
 
 import json
-import queue
 import re
-import shutil
-import subprocess
-import tempfile
 import threading
 import time
 import tkinter as tk
@@ -22,10 +14,11 @@ from tkinter import filedialog, messagebox, scrolledtext
 
 import pdfplumber
 from selenium import webdriver
+from selenium.common.exceptions import NoSuchElementException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
 
@@ -53,500 +46,435 @@ def save_settings(data: dict):
         pass
 
 
-def clean_paragraph(text: str) -> str:
-    text = re.sub(r"(?<=[а-яё])-\s*\n\s*(?=[а-яё])", "", text)
-    text = re.sub(r"\s*\n\s*", " ", text)
-    return re.sub(r"\s{2,}", " ", text).strip()
-
-
 # ============================================================
 # ПАРСИНГ PDF
 # ============================================================
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
-        page = pdf.pages[0]
-        width, height = page.width, page.height
-        words = page.extract_words()
+        text = pdf.pages[0].extract_text() or ""
 
-        def find_top(needle: str):
-            for w in words:
-                if needle.lower() in w["text"].lower():
-                    return w["top"]
-            return None
+    data = {}
 
-        y_annot = find_top("Аннотация") or 0
-        y_cit = find_top("цитирования") or find_top("Для") or height
-
-        top_text = page.crop((0, 0, width, max(y_annot - 2, 1))).extract_text() or ""
-        bottom_text = page.crop((0, max(y_cit - 2, 0), width, height)).extract_text() or ""
-
-        split_x = width * 0.60
-        for w in words:
-            if w["text"].startswith("Ключевые") and w["top"] >= y_annot - 5:
-                split_x = max(w["x0"] - 10, width * 0.45)
-                break
-
-        middle_left = page.crop((0, y_annot - 2, split_x, y_cit + 2)).extract_text() or ""
-        middle_right = page.crop((split_x, y_annot - 2, width, y_cit + 2)).extract_text() or ""
-
-        data = {}
-
-        m = re.search(r"УДК\s*([0-9][0-9\.\+]+)", top_text)
-        data["udc"] = m.group(1).strip() if m else ""
-
-        m = re.search(r"DOI\s*([^\s]+)", top_text)
-        data["doi"] = m.group(1).strip() if m else ""
-
-        m = re.search(
-            r"Для цитирования:\s*(.+?)\s*//\s*(.+?)\.\s*(\d{4})\.\s*№\s*(\d+)\.\s*С\.\s*([0-9\-–]+)",
-            bottom_text or (top_text + "\n" + middle_left + "\n" + middle_right),
-            re.DOTALL,
-        )
-        if m:
-            authors_title = m.group(1).strip()
-            data["journal"] = m.group(2).strip()
-            data["year"] = m.group(3).strip()
-            data["issue"] = m.group(4).strip()
-            data["pages"] = m.group(5).strip()
-            title = re.sub(r"^[А-ЯЁ][а-яё\-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.\s*", "", authors_title)
-            data["title"] = clean_paragraph(title)
-        else:
-            data.update({"journal": "", "year": "", "issue": "", "pages": "", "title": ""})
-
-        head = top_text.split("ORCID", 1)[0]
-        matches = re.findall(r"\n([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\s*\n", head)
-        if not matches:
-            matches = re.findall(r"\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\b", head)
-        data["author_full"] = matches[-1].strip() if matches else ""
-
-        abstract_raw = re.sub(r"^\s*Аннотация\s*", "", middle_left)
-        abstract_raw = re.split(r"\n\s*Ключевые слова", abstract_raw)[0]
-        data["abstract"] = clean_paragraph(abstract_raw)
-
-        kw_raw = re.sub(r"^\s*Ключевые слова\s*", "", middle_right)
-        kw_raw = re.split(r"\n\s*Для цитирования", kw_raw)[0]
-        kw_text = clean_paragraph(kw_raw)
-        data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
-
-        data["language"] = "русский" if "Аннотация" in top_text or "Аннотация" in middle_left else "английский"
-        if not data.get("year"):
-            m = re.search(r"\b(19|20)\d{2}\b", top_text + bottom_text)
-            data["year"] = m.group(0) if m else ""
-
-        return data
-
-
-# ============================================================
-# РАБОТА С ПРОФИЛЕМ CHROME (РЕШЕНИЕ 1)
-# ============================================================
-def is_chrome_running() -> bool:
-    try:
-        out = subprocess.check_output(
-            ["tasklist"],
-            creationflags=0x08000000,  # CREATE_NO_WINDOW
-            text=True,
-            errors="ignore",
-        )
-        return "chrome.exe" in out.lower()
-    except Exception:
-        return False
-
-
-def get_source_chrome_user_data() -> Path | None:
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        return None
-    p = Path(local) / "Google" / "Chrome" / "User Data"
-    return p if p.exists() else None
-
-
-def get_profile_name(root_dir: Path) -> str:
-    ls_file = root_dir / "Local State"
-    if ls_file.exists():
-        try:
-            ls = json.loads(ls_file.read_text(encoding="utf-8", errors="ignore"))
-            name = ls.get("profile", {}).get("last_used")
-            if name:
-                return name
-        except Exception:
-            pass
-    return "Default"
-
-
-def clone_main_chrome_profile(log_cb) -> bool:
-    """
-    Копирует Local State и активную папку профиля из основного Chrome
-    в PROFILE_DIR (без кэшей), чтобы сохранить авторизацию.
-    """
-    src_root = get_source_chrome_user_data()
-    if not src_root:
-        log_cb("Основной профиль Chrome не найден — использую сохранённый профиль бота.")
-        return False
-
-    prof_name = get_profile_name(src_root)
-    src_prof = src_root / prof_name
-    if not src_prof.exists():
-        src_prof = src_root / "Default"
-        prof_name = "Default"
-
-    if not src_prof.exists():
-        log_cb(f"Не найдена папка профиля Chrome ({prof_name}).")
-        return False
-
-    if PROFILE_DIR.exists():
-        shutil.rmtree(PROFILE_DIR, ignore_errors=True)
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Копируем Local State (ключи/настройки профиля)
-    src_ls = src_root / "Local State"
-    if src_ls.exists():
-        try:
-            shutil.copy2(src_ls, PROFILE_DIR / "Local State")
-        except Exception as e:
-            log_cb(f"⚠ Не удалось скопировать Local State: {e}")
-
-    ignore = shutil.ignore_patterns(
-        "Cache",
-        "Code Cache",
-        "GPUCache",
-        "DawnCache",
-        "DawnGraphiteCache",
-        "DawnWebGPUCache",
-        "GrShaderCache",
-        "ShaderCache",
-        "Service Worker",
-        "Extensions",
-        "Extension State",
-        "Local Extension Settings",
-        "Sync Extension Settings",
-        "Managed Extension Settings",
-        "OptimizationGuide*",
-        "optimization_guide*",
-        "Safe Browsing",
-        "SafetyTips",
-        "segmentation_platform",
-        "Crashpad",
-        "CrashReports",
-        "LOCK",
-        "Singleton*",
-    )
-
-    dst_prof = PROFILE_DIR / prof_name
-    try:
-        shutil.copytree(src_prof, dst_prof, ignore=ignore, dirs_exist_ok=True)
-        log_cb(f"✅ Сессия Chrome скопирована (профиль «{prof_name}»).")
-        return True
-    except Exception as e:
-        log_cb(f"⚠ Не удалось полностью скопировать профиль Chrome: {e}")
-        return (PROFILE_DIR / "Default").exists() or dst_prof.exists()
-
-
-# ============================================================
-# SELENIUM
-# ============================================================
-def find_by_label(driver, label_text: str):
-    xpaths = [
-        f"//label[contains(normalize-space(.), '{label_text}')]/following::input[1]",
-        f"//label[contains(normalize-space(.), '{label_text}')]/following::textarea[1]",
-        f"//*[contains(normalize-space(.), '{label_text}')]/following::input[1]",
-        f"//*[contains(normalize-space(.), '{label_text}')]/following::textarea[1]",
-        f"//input[contains(@placeholder, '{label_text}')]",
-        f"//textarea[contains(@placeholder, '{label_text}')]",
+    # УДК
+    m = re.search(r"УДК\s*([0-9][0-9\.\+\s]*?)\n", text)
+    udk_raw = m.group(1).strip() if m else ""
+    data["udc_raw"] = udk_raw
+    data["udk_list"] = [
+        x.strip() for x in re.split(r"[+,;\s]+", udk_raw) if x.strip()
     ]
-    for xp in xpaths:
+
+    # DOI
+    m = re.search(r"DOI\s*([^\s]+)", text)
+    data["doi"] = m.group(1).strip() if m else ""
+    if data["doi"]:
+        parts = data["doi"].split("/")
+        if len(parts) >= 2:
+            suffix_head = "-".join(parts[1].split("-")[:2])
+            data["doi_prefix"] = f"{parts[0]}/{suffix_head}"
+        else:
+            data["doi_prefix"] = data["doi"]
+    else:
+        data["doi_prefix"] = ""
+
+    # Цитирование: Автор. Название // Журнал. Год. № N. С. X-Y.
+    m = re.search(
+        r"Для цитирования:\s*(.+?)\s*//\s*(.+?)\.\s*(\d{4})\.\s*№\s*(\d+)\.\s*С\.\s*([0-9\-–]+)",
+        text,
+        re.DOTALL,
+    )
+    if m:
+        authors_title = m.group(1).strip()
+        data["journal"] = m.group(2).strip()
+        data["year"] = m.group(3).strip()
+        data["issue"] = m.group(4).strip()
+        data["pages"] = m.group(5).strip()
+        data["biblio"] = (
+            f"{authors_title} // {data['journal']}. {data['year']}. "
+            f"№ {data['issue']}. С. {data['pages']}."
+        )
+
+        m2 = re.match(
+            r"^([А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)\s*(.+)$",
+            authors_title,
+        )
+        if m2:
+            data["author_short"] = m2.group(1).strip()
+            data["title"] = m2.group(2).strip()
+        else:
+            data["title"] = authors_title
+    else:
+        data["biblio"] = ""
+
+    # Полное ФИО автора (перед ORCID)
+    head = text.split("ORCID", 1)[0]
+    matches = re.findall(
+        r"\n([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\s*\n",
+        head,
+    )
+    if matches:
+        data["author_full"] = matches[-1].strip()
+
+    # Аннотация
+    m = re.search(r"Аннотация\s*\n(.+?)\n\s*Ключевые слова", text, re.DOTALL)
+    data["abstract"] = m.group(1).strip().replace("\n", " ") if m else ""
+
+    # Ключевые слова
+    m = re.search(
+        r"Ключевые слова\s*\n(.+?)\n\s*Для цитирования",
+        text,
+        re.DOTALL,
+    )
+    if m:
+        kw = m.group(1).strip().replace("\n", " ")
+        data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw) if w.strip()]
+    else:
+        data["keywords"] = []
+
+    data["language"] = "русский" if "Аннотация" in text else "английский"
+    if not data.get("year"):
+        m = re.search(r"\b(19|20)\d{2}\b", text)
+        data["year"] = m.group(0) if m else ""
+
+    # Рубрика SCI: 35 = Психология (статья из раздела «Современные тенденции в психологии»)
+    data["sci_value"] = "35"
+
+    return data
+
+
+# ============================================================
+# JS-ПОМОЩНИКИ
+# ============================================================
+def js_set_value(driver, selector: str, value: str) -> bool:
+    """Ставит value в input/textarea и шлёт события input/change/blur."""
+    script = r"""
+    (function(sel, val) {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        el.focus();
+        try { el.value = val; } catch(e) {}
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));
+        el.dispatchEvent(new Event('blur', {bubbles: true}));
+        if (window.jQuery) { try { jQuery(el).trigger('change'); } catch(e) {} }
+        return true;
+    })(arguments[0], arguments[1])
+    """
+    return bool(driver.execute_script(script, selector, value))
+
+
+def js_fill_wysiwyg(driver, textarea_id: str, value: str) -> str:
+    """
+    Заполняет Toast UI Editor, привязанный к textarea, и саму textarea.
+    Возвращает способ, которым удалось заполнить.
+    """
+    script = r"""
+    (function(taId, val) {
+        const ta = document.getElementById(taId);
+        if (!ta) return 'textarea-not-found';
+
+        // Ищем ближайший контейнер Toast UI
+        let root = ta.closest('.form-item__value-wrapper') || ta.parentElement;
+        const ui = root ? root.querySelector('.toastui-editor-defaultUI') : null;
+        const ce = ui
+            ? ui.querySelector('.toastui-editor-ww-container [contenteditable="true"], .ProseMirror[contenteditable="true"], .toastui-editor-contents [contenteditable="true"], [contenteditable="true"]')
+            : (root ? root.querySelector('[contenteditable="true"]') : null);
+
+        let method = 'textarea-fallback';
+
+        if (ce) {
+            ce.focus();
+            try {
+                document.execCommand('selectAll', false, null);
+                document.execCommand('delete', false, null);
+                document.execCommand('insertText', false, val);
+                method = 'toastui-execCommand';
+            } catch (e) {
+                // fallback: innerHTML + события
+                const safe = val
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;');
+                ce.innerHTML = safe.split(/\n+/).map(p => '<p>' + p + '</p>').join('');
+                method = 'toastui-innerHTML';
+            }
+            ce.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: val}));
+            ce.dispatchEvent(new Event('change', {bubbles: true}));
+            ce.dispatchEvent(new Event('blur', {bubbles: true}));
+        }
+
+        // В любом случае обновляем саму textarea
+        ta.value = val;
+        ta.dispatchEvent(new Event('input', {bubbles: true}));
+        ta.dispatchEvent(new Event('change', {bubbles: true}));
+        ta.dispatchEvent(new Event('blur', {bubbles: true}));
+        if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+
+        return method;
+    })(arguments[0], arguments[1])
+    """
+    return driver.execute_script(script, textarea_id, value)
+
+
+def set_input(el, value: str):
+    el.click()
+    try:
+        el.clear()
+    except Exception:
+        el.send_keys(Keys.CONTROL, "a")
+        el.send_keys(Keys.DELETE)
+    el.send_keys(value)
+
+
+def try_click_dropdown_option(driver) -> bool:
+    """Пытается кликнуть первый видимый пункт автодополнения."""
+    selectors = [
+        ".selectize-dropdown-content .option",
+        ".selectize-dropdown .option",
+        ".ui-autocomplete .ui-menu-item",
+        ".b-fieldautocomplete__dropdown .b-fieldautocomplete__item",
+        ".b-fieldautocomplete__item",
+        ".b-tags-field .b-tag-suggestion",
+    ]
+    for sel in selectors:
         try:
-            el = driver.find_element(By.XPATH, xp)
-            if el.is_displayed():
-                return el
+            for opt in driver.find_elements(By.CSS_SELECTOR, sel):
+                if opt.is_displayed():
+                    opt.click()
+                    return True
         except Exception:
             continue
-    return None
+    return False
 
 
-def set_input_js(driver, el, value: str):
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-    time.sleep(0.2)
-    driver.execute_script(
-        """
-        arguments[0].removeAttribute('readonly');
-        arguments[0].removeAttribute('disabled');
-        arguments[0].value = arguments[1];
-        arguments[0].dispatchEvent(new Event('input', {bubbles: true}));
-        arguments[0].dispatchEvent(new Event('change', {bubbles: true}));
-        """,
-        el,
-        value,
-    )
-
-
-def fill_rich_text(driver, label: str, value: str) -> str:
-    """
-    Исправлено: JS выполняется на верхнем уровне (без IIFE),
-    поэтому execute_script гарантированно возвращает строку, а не None.
-    """
-    safe = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    js = r"""
-        const label = arguments[0];
-        const value = arguments[1];
-        const all = Array.from(document.querySelectorAll('*'));
-        const lab = all.find(el => el.children.length === 0 &&
-                                   el.textContent.trim().startsWith(label));
-        let root = document;
-        if (lab) {
-            let p = lab.parentElement;
-            while (p && !p.querySelector('[contenteditable="true"], textarea, iframe')) {
-                p = p.parentElement;
-            }
-            if (p) root = p;
-        }
-        const ce = root.querySelector('[contenteditable="true"]');
-        if (ce) {
-            ce.scrollIntoView({block: 'center'});
-            ce.innerHTML = value;
-            ce.dispatchEvent(new Event('input', {bubbles: true}));
-            ce.dispatchEvent(new Event('change', {bubbles: true}));
-            return 'contenteditable';
-        }
-        const ta = root.querySelector('textarea');
-        if (ta) {
-            ta.scrollIntoView({block: 'center'});
-            ta.value = value;
-            ta.dispatchEvent(new Event('input', {bubbles: true}));
-            return 'textarea';
-        }
-        return 'not-found';
-    """
-    try:
-        res = driver.execute_script(js, label, safe)
-    except Exception:
-        res = None
-
-    if isinstance(res, str) and res != "not-found":
-        return res
-
-    # Fallback: iframe (TinyMCE / CKEditor)
-    for fr in driver.find_elements(By.TAG_NAME, "iframe"):
-        try:
-            driver.switch_to.frame(fr)
-            b = driver.find_element(By.TAG_NAME, "body")
-            b.clear()
-            b.send_keys(value)
-            driver.switch_to.default_content()
-            return "iframe"
-        except Exception:
-            driver.switch_to.default_content()
-
-    return "not-found"
-
-
-def dump_form_fields(driver, log_cb):
-    log_cb("--- Доступные поля на странице ---")
-    for el in driver.find_elements(By.CSS_SELECTOR, "input, textarea, select, [contenteditable='true']"):
-        try:
-            if not el.is_displayed():
-                continue
-            info = {
-                "tag": el.tag_name,
-                "type": el.get_attribute("type"),
-                "name": el.get_attribute("name"),
-                "id": el.get_attribute("id"),
-                "placeholder": el.get_attribute("placeholder"),
-            }
-            log_cb(f"  {info}")
-        except Exception:
-            pass
-    log_cb("--- Конец списка полей ---")
-
-
-def create_driver(log_cb):
+# ============================================================
+# ОСНОВНАЯ ЛОГИКА ЗАПОЛНЕНИЯ
+# ============================================================
+def fill_site(url: str, data: dict, log_cb, done_cb):
     options = webdriver.ChromeOptions()
     options.add_argument(f"--user-data-dir={PROFILE_DIR}")
-
-    # Выбираем тот же профиль, что и в основном Chrome
-    prof_name = get_profile_name(PROFILE_DIR)
-    options.add_argument(f"--profile-directory={prof_name}")
-
-    # Скрываем автоматизацию (Решение 3)
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
-
     options.add_argument("--start-maximized")
-    options.add_argument("--no-first-run")
-    options.add_argument("--no-default-browser-check")
-    options.add_argument("--disable-popup-blocking")
 
-    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
-    local_driver = base / "chromedriver.exe"
-    if local_driver.exists():
-        log_cb(f"Использую локальный драйвер: {local_driver}")
-        driver = webdriver.Chrome(
-            service=Service(executable_path=str(local_driver), log_output=os.devnull),
-            options=options,
-        )
-    else:
-        try:
-            log_cb("Пробую встроенный Selenium Manager…")
-            driver = webdriver.Chrome(options=options)
-        except Exception as e:
-            log_cb(f"Selenium Manager не сработал: {e}")
-            log_cb("Пробую webdriver-manager…")
-            driver = webdriver.Chrome(
-                service=Service(ChromeDriverManager().install(), log_output=os.devnull),
-                options=options,
-            )
-
-    # Подменяем navigator.webdriver
-    try:
-        driver.execute_cdp_cmd(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {
-                "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-            },
-        )
-    except Exception:
-        pass
-
-    return driver
-
-
-def fill_site(url: str, data: dict, post, done_cb):
     driver = None
     try:
-        # 1. Если открыт обычный Chrome — предупреждаем и ждём, пока пользователь его закроет
-        if is_chrome_running():
-            ev = threading.Event()
-            post((
-                "ask",
-                "Закройте Chrome",
-                "Для переноса вашей авторизации с основного Chrome "
-                "закройте все его окна и нажмите ОК.\n\n"
-                "После этого программа скопирует профиль и откроет новый Chrome.",
-                ev,
-            ))
-            ev.wait()
+        log_cb("Скачиваю драйвер Chrome…")
+        service = Service(ChromeDriverManager().install())
+        log_cb("Запускаю Chrome…")
+        driver = webdriver.Chrome(service=service, options=options)
 
-        # 2. Копируем профиль основного Chrome
-        post(("log", "Копирую сессию из основного Chrome…"))
-        clone_main_chrome_profile(lambda m: post(("log", m)))
-
-        # 3. Запускаем Chrome
-        post(("log", "Запускаю Chrome…"))
-        driver = create_driver(lambda m: post(("log", m)))
-
-        post(("log", f"Chrome запущен. Открываю {url}"))
+        log_cb(f"Открываю {url}")
         driver.get(url)
 
-        ev = threading.Event()
-        post((
-            "ask",
+        messagebox.showinfo(
             "Готово?",
-            "Chrome открыт с вашим профилем.\n\n"
-            "1. Если сайт всё же попросит войти — войдите.\n"
-            "2. Убедитесь, что открыта форма «Загрузка статьи: шаг 2».\n"
-            "3. Нажмите ОК — начнётся заполнение.",
-            ev,
-        ))
-        ev.wait()
+            "Открыт браузер.\n\n"
+            "Если нужно — войдите в аккаунт и дождитесь формы "
+            "«Загрузка статьи: шаг 2».\n\n"
+            "Затем нажмите ОК — скрипт примет правила (если они есть) "
+            "и заполнит поля.",
+        )
 
-        post(("log", "Заполняю поля…"))
-        time.sleep(1)
+        wait = WebDriverWait(driver, 15)
 
-        # Год
-        el = find_by_label(driver, "Год публикации")
-        if el and data.get("year"):
-            set_input_js(driver, el, data["year"])
-            post(("log", f"  • Год: {data['year']}"))
-        else:
-            post(("log", "  ⚠ поле «Год публикации» не найдено"))
+        # 1. Принять правила, если есть кнопка «Продолжить!»
+        try:
+            rules_btn = driver.find_element(
+                By.CSS_SELECTOR, ".b-form-article-edit-rules .btn-primary"
+            )
+            if rules_btn.is_displayed():
+                log_cb("Принимаю правила публикации (кнопка «Продолжить!»)…")
+                rules_btn.click()
+                time.sleep(1.5)
+        except NoSuchElementException:
+            pass
 
-        # Название
-        el = find_by_label(driver, "Название")
-        if el and data.get("title"):
-            set_input_js(driver, el, data["title"])
-            post(("log", f"  • Название: {data['title'][:80]}…"))
-        else:
-            post(("log", "  ⚠ поле «Название» не найдено"))
+        # 2. Ждём форму
+        try:
+            wait.until(EC.presence_of_element_located((By.ID, "form-article-edit")))
+        except Exception:
+            log_cb("⚠ Не нашёл форму #form-article-edit, продолжаю…")
 
-        # Аннотация
-        if data.get("abstract"):
-            mode = fill_rich_text(driver, "Аннотация", data["abstract"])
-            post(("log", f"  • Аннотация: способ {mode}"))
-        else:
-            post(("log", "  ⚠ аннотация пустая"))
+        filled = 0
+        total = 10
 
-        # Соавтор(ы): сначала простое поле, потом кнопка "+"
-        coauthor = data.get("author_full") or data.get("author_short")
-        if coauthor:
-            inp = find_by_label(driver, "Соавтор")
-            if not inp:
-                try:
-                    btn = driver.find_element(
-                        By.XPATH,
-                        "//*[contains(normalize-space(.),'Соавтор')]/..//button"
-                        " | //*[contains(normalize-space(.),'Соавтор')]/..//a",
-                    )
-                    btn.click()
-                    time.sleep(1)
-                    inp = find_by_label(driver, "Соавтор")
-                except Exception:
-                    pass
-            if inp:
-                set_input_js(driver, inp, coauthor)
-                post(("log", f"  • Соавтор: {coauthor}"))
+        # --- Год публикации ---
+        try:
+            el = driver.find_element(By.ID, "edit-publish-year")
+            if el.is_displayed() and data.get("year"):
+                set_input(el, data["year"])
+                filled += 1
+                log_cb(f"✅ Год публикации: {data['year']}")
             else:
-                post(("log", "  ⚠ поле соавтора не найдено"))
+                log_cb("⚠ Поле «Год публикации» не найдено/не видно")
+        except Exception as e:
+            log_cb(f"⚠ Год публикации: {e}")
 
-        # Журнал
-        el = find_by_label(driver, "Журнал")
-        if el and data.get("journal"):
-            set_input_js(driver, el, data["journal"])
-            post(("log", f"  • Журнал: {data['journal']}"))
+        # --- Название ---
+        try:
+            el = driver.find_element(By.ID, "edit-title")
+            if data.get("title"):
+                set_input(el, data["title"])
+                filled += 1
+                log_cb(f"✅ Название: {data['title'][:80]}…")
+            else:
+                log_cb("⚠ Название пустое в PDF")
+        except Exception as e:
+            log_cb(f"⚠ Название: {e}")
+
+        # --- Аннотация (Toast UI) ---
+        try:
+            if data.get("abstract"):
+                method = js_fill_wysiwyg(driver, "edit-description", data["abstract"])
+                filled += 1
+                log_cb(f"✅ Аннотация заполнена ({method})")
+            else:
+                log_cb("⚠ Аннотация пустая в PDF")
+        except Exception as e:
+            log_cb(f"⚠ Аннотация: {e}")
+
+        # --- Соавтор(ы) ---
+        coauthor = data.get("author_full") or data.get("author_short") or ""
+        if coauthor:
+            try:
+                el = driver.find_element(By.ID, "edit-subAuthors")
+                el.click()
+                set_input(el, coauthor)
+                time.sleep(1.5)
+                if try_click_dropdown_option(driver):
+                    log_cb(f"✅ Соавтор выбран из подсказок: {coauthor}")
+                else:
+                    el.send_keys(Keys.ENTER)
+                    log_cb(f"✅ Соавтор введён (без выбора подсказки): {coauthor}")
+                filled += 1
+            except Exception as e:
+                log_cb(f"⚠ Соавтор: {e}")
         else:
-            post(("log", "  ⚠ поле «Журнал» не найдено"))
+            log_cb("⚠ Соавтор не извлечён")
 
-        # УДК
-        el = find_by_label(driver, "Рубрики УДК") or find_by_label(driver, "УДК")
-        if el and data.get("udc"):
-            set_input_js(driver, el, data["udc"])
-            post(("log", f"  • УДК: {data['udc']}"))
+        # --- Журнал ---
+        journal = data.get("journal", "")
+        if journal:
+            journal_done = False
+            try:
+                el = driver.find_element(By.ID, "edit-periodical-id")
+                el.click()
+                set_input(el, journal)
+                time.sleep(2.0)
+                if try_click_dropdown_option(driver):
+                    log_cb(f"✅ Журнал выбран из справочника: {journal}")
+                    journal_done = True
+                else:
+                    el.send_keys(Keys.ENTER)
+                    log_cb("ℹ Журнал не найден в подсказках — пробую свободную форму")
+            except Exception as e:
+                log_cb(f"⚠ Журнал (автодополнение): {e}")
+
+            if not journal_done:
+                try:
+                    toggle = driver.find_element(By.CSS_SELECTOR, ".b-periodical-info-toggle")
+                    if toggle.is_displayed():
+                        toggle.click()
+                        time.sleep(0.7)
+                    js_set_value(driver, "#edit-periodicalInfo", journal)
+                    filled += 1
+                    log_cb(f"✅ Журнал (свободная форма): {journal}")
+                except Exception as e:
+                    log_cb(f"⚠ Журнал (свободная форма): {e}")
+            else:
+                filled += 1
+
+        # --- Рубрика SCI каталога ---
+        try:
+            sel_el = driver.find_element(By.ID, "edit-sci")
+            Select(sel_el).select_by_value(data.get("sci_value", "35"))
+            filled += 1
+            log_cb("✅ Рубрика SCI: Психология (35)")
+        except Exception as e:
+            log_cb(f"⚠ Рубрика SCI: {e}")
+
+        # --- Ключевые фразы ---
+        try:
+            keywords = data.get("keywords", [])
+            if keywords:
+                val = ", ".join(keywords)
+                el = driver.find_element(By.ID, "edit-tags")
+                el.click()
+                set_input(el, val)
+                time.sleep(0.5)
+                js_set_value(driver, "#edit-tags", val)
+                filled += 1
+                log_cb(f"✅ Ключевые фразы: {len(keywords)} шт.")
+        except Exception as e:
+            log_cb(f"⚠ Ключевые фразы: {e}")
+
+        # --- Рубрики УДК (316.6, 159.9) ---
+        try:
+            udk_list = data.get("udk_list", [])
+            if udk_list:
+                el = driver.find_element(By.ID, "edit-udk")
+                el.click()
+                try:
+                    el.clear()
+                except Exception:
+                    el.send_keys(Keys.CONTROL, "a")
+                    el.send_keys(Keys.DELETE)
+                for code in udk_list:
+                    el.send_keys(code)
+                    time.sleep(1.2)
+                    if try_click_dropdown_option(driver):
+                        log_cb(f"  • УДК {code} — выбран из подсказок")
+                    else:
+                        el.send_keys(Keys.ENTER)
+                        log_cb(f"  • УДК {code} — введён вручную")
+                    el.send_keys(",")
+                    time.sleep(0.3)
+                # Страховка: если плагин не сохранил значения, пишем в textarea
+                current_val = el.get_attribute("value") or ""
+                if not all(c in current_val for c in udk_list):
+                    js_set_value(driver, "#edit-udk", ", ".join(udk_list))
+                filled += 1
+                log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
+        except Exception as e:
+            log_cb(f"⚠ УДК: {e}")
+
+        # --- Префикс DOI ---
+        try:
+            if data.get("doi_prefix"):
+                el = driver.find_element(By.ID, "edit-uri")
+                if el.is_displayed():
+                    set_input(el, data["doi_prefix"])
+                    filled += 1
+                    log_cb(f"✅ Префикс DOI: {data['doi_prefix']}")
+        except Exception as e:
+            log_cb(f"⚠ Префикс DOI: {e}")
+
+        # --- Библиографическая запись ---
+        try:
+            if data.get("biblio"):
+                el = driver.find_element(By.ID, "edit-biblio")
+                set_input(el, data["biblio"])
+                filled += 1
+                log_cb(f"✅ Библиогр. запись: {data['biblio'][:100]}…")
+        except Exception as e:
+            log_cb(f"⚠ Библиогр. запись: {e}")
+
+        log_cb("")
+        log_cb("ℹ Поля «Список литературы» и «Текстовый фрагмент статьи» не заполняются — проверьте вручную.")
+        log_cb(f"Итого заполнено: {filled} / {total}")
+        if filled == 0:
+            log_cb("⚠ Ни одно поле не заполнено. Откройте DevTools и проверьте URL/форму.")
         else:
-            post(("log", "  ⚠ поле «УДК» не найдено"))
+            log_cb("✅ Готово. Проверьте поля и нажмите «Сохранить» вручную.")
 
-        # Ключевые фразы
-        el = find_by_label(driver, "Ключевые фразы")
-        if el and data.get("keywords"):
-            set_input_js(driver, el, ", ".join(data["keywords"]))
-            post(("log", f"  • Ключевые фразы: {len(data['keywords'])} шт."))
-        else:
-            post(("log", "  ⚠ поле «Ключевые фразы» не найдено"))
-
-        # Если что-то не нашли — выводим список полей в лог
-        if "not-found" in locals() or True:
-            dump_form_fields(driver, lambda m: post(("log", m)))
-
-        post(("log", "✅ Поля заполнены. Проверьте и сохраните форму вручную."))
-        ev2 = threading.Event()
-        post((
-            "ask",
+        messagebox.showinfo(
             "Готово",
-            "Поля заполнены.\nПроверьте и сохраните форму вручную.\n\n"
-            "Нажмите ОК, чтобы закрыть Chrome.",
-            ev2,
-        ))
-        ev2.wait()
+            f"Заполнено полей: {filled} / {total}.\n\n"
+            "Проверьте всё в браузере и сохраните форму вручную.\n\n"
+            "Нажмите ОК, чтобы закрыть браузер.",
+        )
 
     except Exception as e:
-        post(("log", f"❌ Ошибка: {e}"))
-        ev_err = threading.Event()
-        post((
-            "ask",
-            "Ошибка",
-            f"Произошла ошибка:\n{e}\n\n"
-            "Окно Chrome останется открытым, пока вы не нажмёте ОК.",
-            ev_err,
-        ))
-        ev_err.wait()
+        log_cb(f"❌ Ошибка: {e}")
+        messagebox.showerror("Ошибка", str(e))
     finally:
         if driver is not None:
             try:
@@ -566,7 +494,6 @@ class App(tk.Tk):
         self.geometry("820x640")
         self.minsize(640, 480)
         self.settings = load_settings()
-        self.q = queue.Queue()
 
         tk.Label(self, text="PDF статьи:").pack(anchor="w", padx=10, pady=(10, 0))
         frm = tk.Frame(self)
@@ -585,6 +512,8 @@ class App(tk.Tk):
             command=self.run,
             bg="#2e7d32",
             fg="white",
+            activebackground="#1b5e20",
+            activeforeground="white",
             height=2,
             font=("Arial", 11, "bold"),
         )
@@ -592,40 +521,9 @@ class App(tk.Tk):
 
         tk.Label(self, text="Лог:").pack(anchor="w", padx=10)
         self.log = scrolledtext.ScrolledText(
-            self,
-            height=20,
-            state="disabled",
-            font=("Consolas", 10),
-            wrap="word",
+            self, height=22, state="disabled", font=("Consolas", 10), wrap="word"
         )
         self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-
-        self.after(100, self._poll)
-
-    def _poll(self):
-        try:
-            while True:
-                item = self.q.get_nowait()
-                kind = item[0]
-                if kind == "log":
-                    self._append_log(item[1])
-                elif kind == "ask":
-                    _, title, text, ev = item
-                    messagebox.showinfo(title, text, parent=self)
-                    ev.set()
-                elif kind == "error":
-                    messagebox.showerror("Ошибка", item[1], parent=self)
-                elif kind == "done":
-                    self.btn.config(state="normal")
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
-
-    def _append_log(self, msg: str):
-        self.log.config(state="normal")
-        self.log.insert("end", msg + "\n")
-        self.log.see("end")
-        self.log.config(state="disabled")
 
     def pick_pdf(self):
         p = filedialog.askopenfilename(
@@ -635,10 +533,15 @@ class App(tk.Tk):
         if p:
             self.pdf_var.set(p)
 
+    def log_write(self, msg: str):
+        self.log.config(state="normal")
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
     def run(self):
         pdf = self.pdf_var.get().strip()
         url = self.url_var.get().strip()
-
         if not pdf or not Path(pdf).exists():
             messagebox.showerror("Ошибка", "Выберите PDF-файл")
             return
@@ -655,23 +558,18 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка PDF", str(e))
             return
 
-        self._append_log("=== Извлечённые поля ===")
+        self.log_write("=== Извлечённые поля ===")
         for k, v in data.items():
             v_str = ", ".join(v) if isinstance(v, list) else str(v)
-            preview = v_str[:300] + ("…" if len(v_str) > 300 else "")
-            self._append_log(f"{k}: {preview}")
-        self._append_log("")
-        self._append_log("=== Заполнение формы ===")
+            preview = v_str[:200] + ("…" if len(v_str) > 200 else "")
+            self.log_write(f"{k}: {preview}")
+        self.log_write("")
+        self.log_write("=== Заполнение формы ===")
 
         self.btn.config(state="disabled")
         threading.Thread(
             target=fill_site,
-            args=(
-                url,
-                data,
-                self.q.put,
-                lambda: self.q.put(("done",)),
-            ),
+            args=(url, data, self.log_write, lambda: self.btn.config(state="normal")),
             daemon=True,
         ).start()
 
