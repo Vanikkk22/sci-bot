@@ -738,4 +738,30 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка", "Укажите URL формы")
             return
 
-       
+        self.settings["form_url"] = url
+        save_settings(self.settings)
+
+        try:
+            data = parse_pdf(pdf)
+        except Exception as e:
+            messagebox.showerror("Ошибка PDF", str(e))
+            return
+
+        self.log_write("=== Извлечённые поля ===")
+        for k, v in data.items():
+            v_str = ", ".join(v) if isinstance(v, list) else str(v)
+            preview = v_str[:200] + ("…" if len(v_str) > 200 else "")
+            self.log_write(f"{k}: {preview}")
+        self.log_write("")
+        self.log_write("=== Заполнение формы ===")
+
+        self.btn.config(state="disabled")
+        threading.Thread(
+            target=fill_site,
+            args=(url, data, self.log_write, lambda: self.btn.config(state="normal")),
+            daemon=True,
+        ).start()
+
+
+if __name__ == "__main__":
+    App().mainloop()
