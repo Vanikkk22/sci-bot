@@ -87,6 +87,48 @@ def _get_client(base_url: Optional[str], api_key: Optional[str]):
     return OpenAI(base_url=base_url, api_key=key)
 
 
+def _extract_content_from_response(resp) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Безопасно достаёт текст ответа из разных форматов:
+    ChatCompletion, dict, str (JSON-строка или просто текст).
+    Возвращает (content, error).
+    """
+    # 1) Строка — сервер вернул plain text или строковый JSON
+    if isinstance(resp, str):
+        s = resp.strip()
+        if s.startswith("{") and s.endswith("}"):
+            # Попробуем распарсить как JSON-объект ChatCompletion
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return None, f"API вернул строку (не JSON): {s[:400]}"
+            if isinstance(obj, dict) and "choices" in obj:
+                try:
+                    return (obj["choices"][0]["message"]["content"] or "").strip(), None
+                except Exception as e:
+                    return None, f"API вернул JSON без content: {e} — {s[:400]}"
+            # Возможно, это сразу нужный JSON-объект с полями статьи
+            return s, None
+        return None, f"API вернул строку вместо JSON: {s[:400]}"
+
+    # 2) Словарь
+    if isinstance(resp, dict):
+        if "choices" in resp:
+            try:
+                return (resp["choices"][0]["message"]["content"] or "").strip(), None
+            except Exception as e:
+                return None, f"dict без content: {e} — {str(resp)[:400]}"
+        if "error" in resp:
+            return None, f"API вернул error: {resp['error']}"
+        return None, f"API вернул dict без choices: {str(resp)[:400]}"
+
+    # 3) Стандартный объект OpenAI ChatCompletion
+    try:
+        return (resp.choices[0].message.content or "").strip(), None
+    except Exception as e:
+        return None, f"Неожиданный формат ответа ({type(resp).__name__}): {e}"
+
+
 def extract_with_llm(
     pdf_path: str,
     model: str = "gpt-4o-mini",
@@ -99,31 +141,53 @@ def extract_with_llm(
         return None, "PDF без текстового слоя (нужен OCR)"
     if len(text) > 20000:
         text = text[:20000]
+
     client = _get_client(base_url, api_key)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"Текст статьи:\n\n{text}\n\nВерни JSON по схеме."},
     ]
+
+    resp = None
+    last_err = None
+
+    # Попытка 1: с response_format=json_object
     try:
         resp = client.chat.completions.create(
-            model=model, messages=messages, temperature=0.1,
+            model=model,
+            messages=messages,
+            temperature=0.1,
             response_format={"type": "json_object"},
         )
-    except Exception:
+    except Exception as e:
+        last_err = e
+
+    # Попытка 2: без response_format
+    if resp is None:
         try:
             resp = client.chat.completions.create(
-                model=model, messages=messages, temperature=0.1,
+                model=model,
+                messages=messages,
+                temperature=0.1,
             )
         except Exception as e:
-            return None, f"Ошибка LLM: {e}"
+            return None, f"Ошибка LLM: {e or last_err}"
 
-    content = (resp.choices[0].message.content or "").strip()
+    content, err = _extract_content_from_response(resp)
+    if err:
+        return None, err
+    if not content:
+        return None, "LLM вернула пустой ответ"
+
+    # Срезаем возможные ```json ... ```
     content = re.sub(r"^```(?:json)?\s*", "", content)
     content = re.sub(r"\s*```$", "", content)
+
     try:
         raw = json.loads(content)
     except Exception as e:
         return None, f"LLM вернула не JSON: {e}\n---\n{content[:400]}"
+
     return normalize_llm_data(raw), None
 
 
