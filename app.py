@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 SCI Bot — загрузка научной статьи на sci.ru (форма «Загрузка статьи: шаг 2»).
-С поддержкой LLM для извлечения метаданных из PDF любой вёрстки.
+Поддерживает LLM (OpenAI-совместимые API) и regex-парсер как fallback.
 """
 
 import json
@@ -15,12 +15,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 
 import pdfplumber
-from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.webdriver import WebDriver as ChromeWebDriver
 from selenium.common.exceptions import (
     NoSuchElementException,
     StaleElementReferenceException,
 )
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
@@ -107,6 +108,7 @@ def _join_lines(lines) -> str:
 
 
 def split_columns(page):
+    """Делит страницу на левую и правую колонки по x-координате слов."""
     try:
         words = page.extract_words()
     except Exception:
@@ -369,7 +371,7 @@ def try_select_suggestion(driver, text: str) -> bool:
 # ЗАПОЛНЕНИЕ ФОРМЫ
 # ============================================================
 def fill_site(url: str, data: dict, log_cb, done_cb):
-    options = webdriver.ChromeOptions()
+    options = ChromeOptions()
     options.add_argument(f"--user-data-dir={PROFILE_DIR}")
     options.add_argument("--start-maximized")
 
@@ -378,7 +380,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         log_cb("Скачиваю драйвер Chrome…")
         service = Service(ChromeDriverManager().install())
         log_cb("Запускаю Chrome…")
-        driver = webdriver.Chrome(service=service, options=options)
+        driver = ChromeWebDriver(service=service, options=options)
 
         log_cb(f"Открываю {url}")
         driver.get(url)
@@ -767,6 +769,10 @@ class App(tk.Tk):
             self.pdf_var.set(p)
 
     def log_write(self, msg: str):
+        # Потокобезопасная запись в лог
+        self.after(0, self._log_write_ui, msg)
+
+    def _log_write_ui(self, msg: str):
         self.log.config(state="normal")
         self.log.insert("end", msg + "\n")
         self.log.see("end")
@@ -789,7 +795,7 @@ class App(tk.Tk):
         try:
             data = self._extract_data(pdf)
             if data is None:
-                self.btn.config(state="normal")
+                self.after(0, lambda: self.btn.config(state="normal"))
                 return
             self.log_write("=== Извлечённые поля ===")
             for k, v in data.items():
@@ -798,10 +804,15 @@ class App(tk.Tk):
                 self.log_write(f"{k}: {preview}")
             self.log_write("")
             self.log_write("=== Заполнение формы ===")
-            fill_site(url, data, self.log_write, lambda: self.btn.config(state="normal"))
+            fill_site(
+                url,
+                data,
+                self.log_write,
+                lambda: self.after(0, lambda: self.btn.config(state="normal")),
+            )
         except Exception as e:
             self.log_write(f"❌ Ошибка: {e}")
-            self.btn.config(state="normal")
+            self.after(0, lambda: self.btn.config(state="normal"))
 
     def _extract_data(self, pdf: str):
         if self.llm_settings.get("llm_enabled"):
