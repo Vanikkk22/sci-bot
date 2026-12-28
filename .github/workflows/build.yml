@@ -30,13 +30,25 @@ jobs:
             --hidden-import llm_extract ^
             --hidden-import selenium ^
             --hidden-import selenium.webdriver ^
+            --hidden-import selenium.webdriver.chrome.options ^
+            --hidden-import selenium.webdriver.chrome.webdriver ^
             --hidden-import selenium.webdriver.chrome.service ^
-            --collect-submodules selenium.webdriver.chromium ^
+            --hidden-import selenium.webdriver.chromium.webdriver ^
+            --hidden-import selenium.webdriver.chromium.options ^
+            --hidden-import selenium.webdriver.remote.webdriver ^
+            --hidden-import selenium.webdriver.remote.webelement ^
+            --collect-all selenium ^
             --collect-all webdriver_manager ^
             --collect-all openai ^
             --collect-all httpx ^
+            --collect-all httpcore ^
+            --collect-all anyio ^
             --collect-all pydantic ^
             --collect-all pydantic_core ^
+            --collect-all certifi ^
+            --collect-all urllib3 ^
+            --collect-all pdfplumber ^
+            --collect-all pdfminer ^
             app.py
 
       - name: Upload EXE as artifact
