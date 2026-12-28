@@ -121,7 +121,7 @@ def _extract_content_from_response(resp) -> Tuple[Optional[str], Optional[str]]:
 
 def extract_with_llm(
     pdf_path: str,
-    model: str = "gpt-4o-mini",
+    model: str = "GigaChat-4-37B-A4B",
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     max_pages: int = 6,
@@ -254,12 +254,7 @@ def normalize_llm_data(raw: dict) -> dict:
     sci = str(raw.get("sci") or "").strip()
     sci_name = str(raw.get("sci_name") or "").strip().lower()
 
-    # Если модель не вернула sci_name — определяем по ключевым словам/названию/УДК
     if not sci_name:
-        haystack = (
-            " ".join(out.get("keywords") or []) if False else ""
-        )
-        # используется raw keywords, т.к. out["keywords"] ещё не заполнен
         kw_raw = raw.get("keywords") or []
         if isinstance(kw_raw, str):
             kw_raw = [kw_raw]
@@ -305,7 +300,8 @@ def extract_llm_cached(
     cache = Path(pdf_path).with_suffix(".llm.json")
     if use_cache and cache.exists():
         try:
-            return json.loads(cache.read_text(encoding="utf-8")), None
+            raw = json.loads(cache.read_text(encoding="utf-8"))
+            return normalize_llm_data(raw), None
         except Exception:
             pass
     data, err = extract_with_llm(pdf_path, model, base_url, api_key, max_pages)
