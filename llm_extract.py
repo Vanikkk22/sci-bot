@@ -88,16 +88,9 @@ def _get_client(base_url: Optional[str], api_key: Optional[str]):
 
 
 def _extract_content_from_response(resp) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Безопасно достаёт текст ответа из разных форматов:
-    ChatCompletion, dict, str (JSON-строка или просто текст).
-    Возвращает (content, error).
-    """
-    # 1) Строка — сервер вернул plain text или строковый JSON
     if isinstance(resp, str):
         s = resp.strip()
         if s.startswith("{") and s.endswith("}"):
-            # Попробуем распарсить как JSON-объект ChatCompletion
             try:
                 obj = json.loads(s)
             except Exception:
@@ -107,11 +100,9 @@ def _extract_content_from_response(resp) -> Tuple[Optional[str], Optional[str]]:
                     return (obj["choices"][0]["message"]["content"] or "").strip(), None
                 except Exception as e:
                     return None, f"API вернул JSON без content: {e} — {s[:400]}"
-            # Возможно, это сразу нужный JSON-объект с полями статьи
             return s, None
         return None, f"API вернул строку вместо JSON: {s[:400]}"
 
-    # 2) Словарь
     if isinstance(resp, dict):
         if "choices" in resp:
             try:
@@ -122,7 +113,6 @@ def _extract_content_from_response(resp) -> Tuple[Optional[str], Optional[str]]:
             return None, f"API вернул error: {resp['error']}"
         return None, f"API вернул dict без choices: {str(resp)[:400]}"
 
-    # 3) Стандартный объект OpenAI ChatCompletion
     try:
         return (resp.choices[0].message.content or "").strip(), None
     except Exception as e:
@@ -151,7 +141,6 @@ def extract_with_llm(
     resp = None
     last_err = None
 
-    # Попытка 1: с response_format=json_object
     try:
         resp = client.chat.completions.create(
             model=model,
@@ -162,7 +151,6 @@ def extract_with_llm(
     except Exception as e:
         last_err = e
 
-    # Попытка 2: без response_format
     if resp is None:
         try:
             resp = client.chat.completions.create(
@@ -179,7 +167,6 @@ def extract_with_llm(
     if not content:
         return None, "LLM вернула пустой ответ"
 
-    # Срезаем возможные ```json ... ```
     content = re.sub(r"^```(?:json)?\s*", "", content)
     content = re.sub(r"\s*```$", "", content)
 
@@ -266,11 +253,34 @@ def normalize_llm_data(raw: dict) -> dict:
 
     sci = str(raw.get("sci") or "").strip()
     sci_name = str(raw.get("sci_name") or "").strip().lower()
+
+    # Если модель не вернула sci_name — определяем по ключевым словам/названию/УДК
+    if not sci_name:
+        haystack = (
+            " ".join(out.get("keywords") or []) if False else ""
+        )
+        # используется raw keywords, т.к. out["keywords"] ещё не заполнен
+        kw_raw = raw.get("keywords") or []
+        if isinstance(kw_raw, str):
+            kw_raw = [kw_raw]
+        haystack = (
+            " ".join(str(x) for x in kw_raw)
+            + " "
+            + out.get("title", "")
+            + " "
+            + " ".join(out.get("udc") or [])
+        ).lower()
+        for k, v in SCI_MAP.items():
+            if k in haystack:
+                sci_name = k
+                break
+
     if not sci and sci_name:
         for k, v in SCI_MAP.items():
             if k in sci_name:
                 sci = v
                 break
+
     out["sci"] = sci
     out["sci_name"] = sci_name
 
