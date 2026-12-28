@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-SCI Bot — графическая обёртка для загрузки статьи на SCI-сайт.
-Исправлено: парсинг двухколоночной страницы PDF + безопасные диалоги из потока.
-"""
+import os
+import sys
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import json
+import queue
 import re
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -45,14 +50,13 @@ def save_settings(data: dict):
 
 
 def clean_paragraph(text: str) -> str:
-    """Убирает переносы слов и лишние пробелы/переводы строк."""
     text = re.sub(r"-\s*\n\s*", "", text)
     text = re.sub(r"\s*\n\s*", " ", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
 # ============================================================
-# ПАРСИНГ PDF (с учётом двух колонок на стр. 1)
+# ПАРСИНГ PDF
 # ============================================================
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
@@ -66,54 +70,30 @@ def parse_pdf(pdf_path: str) -> dict:
                     return w["top"]
             return None
 
-        y_annot = find_top("Аннотация")
-        y_cit = find_top("цитирования") or find_top("Для")
+        y_annot = find_top("Аннотация") or 0
+        y_cit = find_top("цитирования") or find_top("Для") or height
 
-        if y_annot is None:
-            y_annot = 0
-        if y_cit is None:
-            y_cit = height
-
-        # Верхняя часть (одна колонка): УДК, DOI, название, авторы
         top_text = page.crop((0, 0, width, max(y_annot - 2, 1))).extract_text() or ""
-        # Нижняя часть: Для цитирования
         bottom_text = page.crop((0, max(y_cit - 2, 0), width, height)).extract_text() or ""
 
-        # Средняя часть: определяем разрыв между колонками
-        band_words = [w for w in words if y_annot - 2 <= w["top"] <= y_cit + 2]
-        lines = {}
-        for w in band_words:
-            key = round(w["top"] / 3)
-            lines.setdefault(key, []).append(w)
+        # Граница колонок: ищем x0 слова "Ключевые" в правой колонке
+        split_x = width * 0.60
+        for w in words:
+            if w["text"].startswith("Ключевые") and w["top"] >= y_annot - 5:
+                split_x = max(w["x0"] - 10, width * 0.45)
+                break
 
-        split_x = width * 0.55
-        max_gap = 0
-        for ws in lines.values():
-            ws.sort(key=lambda x: x["x0"])
-            for a, b in zip(ws, ws[1:]):
-                gap = b["x0"] - a["x1"]
-                if gap > max_gap:
-                    max_gap = gap
-                    split_x = (a["x1"] + b["x0"]) / 2
-
-        if max_gap >= 20:
-            middle_left = page.crop((0, y_annot - 2, split_x, y_cit + 2)).extract_text() or ""
-            middle_right = page.crop((split_x, y_annot - 2, width, y_cit + 2)).extract_text() or ""
-        else:
-            middle_left = page.crop((0, y_annot - 2, width, y_cit + 2)).extract_text() or ""
-            middle_right = ""
+        middle_left = page.crop((0, y_annot - 2, split_x, y_cit + 2)).extract_text() or ""
+        middle_right = page.crop((split_x, y_annot - 2, width, y_cit + 2)).extract_text() or ""
 
         data = {}
 
-        # УДК
         m = re.search(r"УДК\s*([0-9][0-9\.\+]+)", top_text)
         data["udc"] = m.group(1).strip() if m else ""
 
-        # DOI
         m = re.search(r"DOI\s*([^\s]+)", top_text)
         data["doi"] = m.group(1).strip() if m else ""
 
-        # Для цитирования -> журнал, год, выпуск, страницы, название
         m = re.search(
             r"Для цитирования:\s*(.+?)\s*//\s*(.+?)\.\s*(\d{4})\.\s*№\s*(\d+)\.\s*С\.\s*([0-9\-–]+)",
             bottom_text or (top_text + "\n" + middle_left + "\n" + middle_right),
@@ -125,51 +105,25 @@ def parse_pdf(pdf_path: str) -> dict:
             data["year"] = m.group(3).strip()
             data["issue"] = m.group(4).strip()
             data["pages"] = m.group(5).strip()
-
-            # Убираем автора в начале: "Павлова Л.Б. "
-            title = re.sub(
-                r"^[А-ЯЁ][а-яё\-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.\s*",
-                "",
-                authors_title,
-            )
+            title = re.sub(r"^[А-ЯЁ][а-яё\-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.\s*", "", authors_title)
             data["title"] = clean_paragraph(title)
         else:
-            data["journal"] = ""
-            data["year"] = ""
-            data["issue"] = ""
-            data["pages"] = ""
-            data["title"] = ""
+            data.update({"journal": "", "year": "", "issue": "", "pages": "", "title": ""})
 
-        # Полное ФИО автора
         head = top_text.split("ORCID", 1)[0]
-        matches = re.findall(
-            r"\n([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\s*\n",
-            head,
-        )
+        matches = re.findall(r"\n([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\s*\n", head)
         if not matches:
-            matches = re.findall(
-                r"\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\b",
-                head,
-            )
+            matches = re.findall(r"\b([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\b", head)
         data["author_full"] = matches[-1].strip() if matches else ""
 
-        # Аннотация
-        abstract_raw = middle_left
-        abstract_raw = re.sub(r"^\s*Аннотация\s*", "", abstract_raw)
+        abstract_raw = re.sub(r"^\s*Аннотация\s*", "", middle_left)
         abstract_raw = re.split(r"\n\s*Ключевые слова", abstract_raw)[0]
         data["abstract"] = clean_paragraph(abstract_raw)
 
-        # Ключевые слова
-        kw_raw = middle_right
-        if kw_raw:
-            kw_raw = re.sub(r"^\s*Ключевые слова\s*", "", kw_raw)
-            kw_raw = re.split(r"\n\s*Для цитирования", kw_raw)[0]
-            kw_text = clean_paragraph(kw_raw)
-            data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
-        else:
-            m = re.search(r"Ключевые слова\s*\n?(.+?)(?:\n\s*Для цитирования|\Z)", top_text + "\n" + middle_left, re.DOTALL)
-            kw_text = clean_paragraph(m.group(1)) if m else ""
-            data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+        kw_raw = re.sub(r"^\s*Ключевые слова\s*", "", middle_right)
+        kw_raw = re.split(r"\n\s*Для цитирования", kw_raw)[0]
+        kw_text = clean_paragraph(kw_raw)
+        data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
 
         data["language"] = "русский" if "Аннотация" in top_text or "Аннотация" in middle_left else "английский"
         if not data.get("year"):
@@ -180,7 +134,7 @@ def parse_pdf(pdf_path: str) -> dict:
 
 
 # ============================================================
-# SELENIUM-ХЕЛПЕРЫ
+# SELENIUM
 # ============================================================
 def find_by_label(driver, label_text: str):
     xpaths = [
@@ -258,67 +212,92 @@ def fill_rich_text(driver, label: str, value: str) -> str:
     return "not-found"
 
 
-def ask_user_safe(root, title: str, text: str):
-    """Показывает messagebox из главного потока и ждёт нажатия ОК."""
-    ev = threading.Event()
-
-    def show():
-        messagebox.showinfo(title, text, parent=root)
-        ev.set()
-
-    root.after(0, show)
-    ev.wait()
-
-
-# ============================================================
-# ЗАПОЛНЕНИЕ ФОРМЫ
-# ============================================================
-def fill_site(root, url: str, data: dict, log_cb, done_cb):
+def create_driver(log_cb, use_profile=True):
     options = webdriver.ChromeOptions()
-    options.add_argument(f"--user-data-dir={PROFILE_DIR}")
+    if use_profile:
+        options.add_argument(f"--user-data-dir={PROFILE_DIR}")
+    else:
+        options.add_argument(f"--user-data-dir={tempfile.mkdtemp(prefix='sci_bot_')}")
     options.add_argument("--start-maximized")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-popup-blocking")
 
-    driver = None
-    try:
-        log_cb("Скачиваю драйвер Chrome…")
-        service = Service(ChromeDriverManager().install())
-
-        log_cb("Запускаю Chrome…")
-        driver = webdriver.Chrome(service=service, options=options)
-
-        log_cb(f"Открываю {url}")
-        driver.get(url)
-
-        ask_user_safe(
-            root,
-            "Готово?",
-            "Открыт Chrome (отдельное окно).\n\n"
-            "1. Если сайт просит войти — войдите в аккаунт.\n"
-            "2. Убедитесь, что открыта форма «Загрузка статьи: шаг 2».\n"
-            "3. Нажмите ОК — поля заполнятся автоматически.",
+    # 1. Локальный chromedriver.exe рядом с SCI_Bot.exe
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    local_driver = base / "chromedriver.exe"
+    if local_driver.exists():
+        log_cb(f"Использую локальный драйвер: {local_driver}")
+        return webdriver.Chrome(
+            service=Service(executable_path=str(local_driver), log_output=os.devnull),
+            options=options,
         )
 
-        log_cb("Заполняю поля…")
+    # 2. Selenium Manager (встроен в Selenium 4.6+)
+    try:
+        log_cb("Пробую встроенный Selenium Manager…")
+        return webdriver.Chrome(options=options)
+    except Exception as e:
+        log_cb(f"Selenium Manager не сработал: {e}")
+
+    # 3. webdriver-manager
+    log_cb("Пробую webdriver-manager…")
+    return webdriver.Chrome(
+        service=Service(ChromeDriverManager().install(), log_output=os.devnull),
+        options=options,
+    )
+
+
+def fill_site(url: str, data: dict, post, done_cb):
+    """
+    post(("type", ...)) — потокобезопасная отправка в GUI.
+    """
+    driver = None
+    try:
+        post(("log", "Запускаю Chrome…"))
+        try:
+            driver = create_driver(lambda m: post(("log", m)), use_profile=True)
+        except Exception as e:
+            post(("log", f"Не удалось запустить с сохранённым профилем: {e}"))
+            post(("log", "Пробую временный профиль…"))
+            driver = create_driver(lambda m: post(("log", m)), use_profile=False)
+
+        post(("log", f"Chrome запущен. Открываю {url}"))
+        driver.get(url)
+
+        ev = threading.Event()
+        post((
+            "ask",
+            "Готово?",
+            "Chrome открыт.\n\n"
+            "1. Войдите на сайт, если нужно.\n"
+            "2. Откройте форму «Загрузка статьи: шаг 2».\n"
+            "3. Нажмите ОК — начнётся заполнение.",
+            ev,
+        ))
+        ev.wait()
+
+        post(("log", "Заполняю поля…"))
 
         el = find_by_label(driver, "Год публикации")
         if el and data.get("year"):
             set_input(el, data["year"])
-            log_cb(f"  • Год: {data['year']}")
+            post(("log", f"  • Год: {data['year']}"))
         else:
-            log_cb("  ⚠ поле «Год публикации» не найдено")
+            post(("log", "  ⚠ поле «Год публикации» не найдено"))
 
         el = find_by_label(driver, "Название")
         if el and data.get("title"):
             set_input(el, data["title"])
-            log_cb(f"  • Название: {data['title'][:80]}…")
+            post(("log", f"  • Название: {data['title'][:80]}…"))
         else:
-            log_cb("  ⚠ поле «Название» не найдено")
+            post(("log", "  ⚠ поле «Название» не найдено"))
 
         if data.get("abstract"):
             mode = fill_rich_text(driver, "Аннотация", data["abstract"])
-            log_cb(f"  • Аннотация: способ {mode}")
+            post(("log", f"  • Аннотация: способ {mode}"))
         else:
-            log_cb("  ⚠ аннотация пустая")
+            post(("log", "  ⚠ аннотация пустая"))
 
         coauthor = data.get("author_full") or data.get("author_short")
         if coauthor:
@@ -333,39 +312,41 @@ def fill_site(root, url: str, data: dict, log_cb, done_cb):
                 inp = find_by_label(driver, "Соавтор")
                 if inp:
                     set_input(inp, coauthor)
-                    log_cb(f"  • Соавтор: {coauthor}")
+                    post(("log", f"  • Соавтор: {coauthor}"))
                 else:
-                    log_cb("  ⚠ поле соавтора не найдено")
+                    post(("log", "  ⚠ поле соавтора не найдено"))
             except Exception as e:
-                log_cb(f"  ⚠ соавтор не добавлен: {e}")
+                post(("log", f"  ⚠ соавтор не добавлен: {e}"))
 
         el = find_by_label(driver, "Журнал")
         if el and data.get("journal"):
             set_input(el, data["journal"])
-            log_cb(f"  • Журнал: {data['journal']}")
+            post(("log", f"  • Журнал: {data['journal']}"))
         else:
-            log_cb("  ⚠ поле «Журнал» не найдено")
+            post(("log", "  ⚠ поле «Журнал» не найдено"))
 
         el = find_by_label(driver, "Рубрики УДК") or find_by_label(driver, "УДК")
         if el and data.get("udc"):
             set_input(el, data["udc"])
-            log_cb(f"  • УДК: {data['udc']}")
+            post(("log", f"  • УДК: {data['udc']}"))
         else:
-            log_cb("  ⚠ поле «УДК» не найдено")
+            post(("log", "  ⚠ поле «УДК» не найдено"))
 
         el = find_by_label(driver, "Ключевые фразы")
         if el and data.get("keywords"):
             set_input(el, ", ".join(data["keywords"]))
-            log_cb(f"  • Ключевые фразы: {len(data['keywords'])} шт.")
+            post(("log", f"  • Ключевые фразы: {len(data['keywords'])} шт."))
         else:
-            log_cb("  ⚠ поле «Ключевые фразы» не найдено")
+            post(("log", "  ⚠ поле «Ключевые фразы» не найдено"))
 
-        log_cb("✅ Поля заполнены. Проверьте и сохраните форму вручную.")
-        ask_user_safe(root, "Готово", "Поля заполнены.\nПроверьте и сохраните форму вручную.\n\nНажмите ОК, чтобы закрыть Chrome.")
+        post(("log", "✅ Поля заполнены. Проверьте и сохраните форму вручную."))
+        ev2 = threading.Event()
+        post(("ask", "Готово", "Поля заполнены.\nПроверьте и сохраните форму вручную.\n\nНажмите ОК, чтобы закрыть Chrome.", ev2))
+        ev2.wait()
 
     except Exception as e:
-        log_cb(f"❌ Ошибка: {e}")
-        root.after(0, lambda: messagebox.showerror("Ошибка", str(e), parent=root))
+        post(("log", f"❌ Ошибка: {e}"))
+        post(("error", str(e)))
     finally:
         if driver is not None:
             try:
@@ -376,7 +357,7 @@ def fill_site(root, url: str, data: dict, log_cb, done_cb):
 
 
 # ============================================================
-# GUI
+# GUI (всё через очередь)
 # ============================================================
 class App(tk.Tk):
     def __init__(self):
@@ -384,8 +365,8 @@ class App(tk.Tk):
         self.title("SCI Bot — загрузка статьи")
         self.geometry("800x620")
         self.minsize(640, 480)
-
         self.settings = load_settings()
+        self.q = queue.Queue()
 
         tk.Label(self, text="PDF статьи:").pack(anchor="w", padx=10, pady=(10, 0))
         frm = tk.Frame(self)
@@ -399,46 +380,50 @@ class App(tk.Tk):
         tk.Entry(self, textvariable=self.url_var).pack(fill="x", padx=10)
 
         self.btn = tk.Button(
-            self,
-            text="▶  Заполнить форму",
-            command=self.run,
-            bg="#2e7d32",
-            fg="white",
-            activebackground="#1b5e20",
-            activeforeground="white",
-            height=2,
-            font=("Arial", 11, "bold"),
+            self, text="▶  Заполнить форму", command=self.run,
+            bg="#2e7d32", fg="white", height=2, font=("Arial", 11, "bold"),
         )
         self.btn.pack(fill="x", padx=10, pady=10)
 
         tk.Label(self, text="Лог:").pack(anchor="w", padx=10)
-        self.log = scrolledtext.ScrolledText(
-            self,
-            height=20,
-            state="disabled",
-            font=("Consolas", 10),
-            wrap="word",
-        )
+        self.log = scrolledtext.ScrolledText(self, height=20, state="disabled", font=("Consolas", 10), wrap="word")
         self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
-    def pick_pdf(self):
-        p = filedialog.askopenfilename(
-            title="Выберите PDF статьи",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
-        )
-        if p:
-            self.pdf_var.set(p)
+        self.after(100, self._poll)
 
-    def log_write(self, msg: str):
+    def _poll(self):
+        try:
+            while True:
+                item = self.q.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._append_log(item[1])
+                elif kind == "ask":
+                    _, title, text, ev = item
+                    messagebox.showinfo(title, text, parent=self)
+                    ev.set()
+                elif kind == "error":
+                    messagebox.showerror("Ошибка", item[1], parent=self)
+                elif kind == "done":
+                    self.btn.config(state="normal")
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _append_log(self, msg: str):
         self.log.config(state="normal")
         self.log.insert("end", msg + "\n")
         self.log.see("end")
         self.log.config(state="disabled")
 
+    def pick_pdf(self):
+        p = filedialog.askopenfilename(title="Выберите PDF статьи", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
+        if p:
+            self.pdf_var.set(p)
+
     def run(self):
         pdf = self.pdf_var.get().strip()
         url = self.url_var.get().strip()
-
         if not pdf or not Path(pdf).exists():
             messagebox.showerror("Ошибка", "Выберите PDF-файл")
             return
@@ -455,18 +440,23 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка PDF", str(e))
             return
 
-        self.log_write("=== Извлечённые поля ===")
+        self._append_log("=== Извлечённые поля ===")
         for k, v in data.items():
             v_str = ", ".join(v) if isinstance(v, list) else str(v)
             preview = v_str[:300] + ("…" if len(v_str) > 300 else "")
-            self.log_write(f"{k}: {preview}")
-        self.log_write("")
-        self.log_write("=== Заполнение формы ===")
+            self._append_log(f"{k}: {preview}")
+        self._append_log("")
+        self._append_log("=== Заполнение формы ===")
 
         self.btn.config(state="disabled")
         threading.Thread(
             target=fill_site,
-            args=(self, url, data, self.log_write, lambda: self.btn.config(state="normal")),
+            args=(
+                url,
+                data,
+                self.q.put,
+                lambda: self.q.put(("done",)),
+            ),
             daemon=True,
         ).start()
 
