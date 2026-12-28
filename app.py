@@ -14,7 +14,10 @@ from tkinter import filedialog, messagebox, scrolledtext
 
 import pdfplumber
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+)
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -53,29 +56,54 @@ def _clean(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def _join_lines(lines) -> str:
+    """Склеивает строки, корректно убирая переносы слов через дефис."""
+    out = []
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if out and out[-1].endswith("-") and s and (s[0].islower() or s[0].isdigit()):
+            out[-1] = out[-1][:-1] + s
+        else:
+            out.append(s)
+    return _clean(" ".join(out))
+
+
+def extract_columns(page):
+    """Делит страницу на левую и правую колонки через layout=True."""
+    try:
+        layout = page.extract_text(layout=True) or ""
+    except Exception:
+        return "", ""
+    left, right = [], []
+    for raw_line in layout.splitlines():
+        if not raw_line.strip():
+            continue
+        # Большой горизонтальный зазор = граница колонок
+        parts = re.split(r"\s{3,}", raw_line.strip("\n"))
+        parts = [p.strip() for p in parts if p.strip()]
+        if len(parts) >= 2:
+            left.append(parts[0])
+            right.append(" ".join(parts[1:]))
+    return "\n".join(left), "\n".join(right)
+
+
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
         page0 = pdf.pages[0]
         text = page0.extract_text() or ""
-
-        # Режем первую страницу на две колонки — на случай двухколоночной вёрстки
-        left_text = right_text = ""
-        try:
-            w = page0.width
-            left_text = page0.crop((0, 0, w / 2, page0.height)).extract_text() or ""
-            right_text = page0.crop((w / 2, 0, w, page0.height)).extract_text() or ""
-        except Exception:
-            pass
+        left_col, right_col = extract_columns(page0)
 
     data = {}
 
-    # --- УДК (без требования \n в конце) ---
+    # УДК
     m = re.search(r"УДК\s*([0-9][0-9\.\+]*)", text)
     udk_raw = m.group(1).strip() if m else ""
     data["udc_raw"] = udk_raw
     data["udk_list"] = [x.strip() for x in re.split(r"[+,;\s]+", udk_raw) if x.strip()]
 
-    # --- DOI ---
+    # DOI
     m = re.search(r"DOI\s*([^\s]+)", text)
     data["doi"] = m.group(1).strip() if m else ""
     if data["doi"]:
@@ -88,7 +116,7 @@ def parse_pdf(pdf_path: str) -> dict:
     else:
         data["doi_prefix"] = ""
 
-    # --- Цитирование ---
+    # Для цитирования
     m = re.search(
         r"Для цитирования:\s*(.+?)\s*//\s*(.+?)\.\s*(\d{4})\.\s*№\s*(\d+)\.\s*С\.\s*([0-9\-–]+)",
         text,
@@ -104,8 +132,6 @@ def parse_pdf(pdf_path: str) -> dict:
             f"{authors_title} // {data['journal']}. {data['year']}. "
             f"№ {data['issue']}. С. {data['pages']}."
         )
-
-        # Теперь authors_title без переносов строк — регэксп сработает
         m2 = re.match(
             r"^([А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)\s*(.+)$",
             authors_title,
@@ -118,7 +144,7 @@ def parse_pdf(pdf_path: str) -> dict:
     else:
         data["biblio"] = ""
 
-    # --- Полное ФИО автора (перед ORCID) ---
+    # Полное ФИО автора
     head = text.split("ORCID", 1)[0]
     matches = re.findall(
         r"\n([А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+)\s*\n",
@@ -127,47 +153,38 @@ def parse_pdf(pdf_path: str) -> dict:
     if matches:
         data["author_full"] = matches[-1].strip()
 
-    # --- Аннотация: сначала пробуем весь текст, потом колонки ---
+    # Аннотация: сначала из левой колонки, потом fallback по всему тексту
     abstract = ""
-    m = re.search(r"Аннотация\s*\n(.+?)\n\s*Ключевые слова", text, re.DOTALL)
+    m = re.search(r"Аннотация\s*\n(.+)", left_col, re.DOTALL)
     if m:
-        abstract = _clean(m.group(1))
+        abstract = _join_lines(m.group(1).splitlines())
     if not abstract:
-        for t in (left_text, right_text):
-            m = re.search(
-                r"Аннотация\s*\n(.+?)(?:\n\s*Ключевые слова|\Z)",
-                t,
-                re.DOTALL,
-            )
-            if m:
-                abstract = _clean(m.group(1))
-                break
+        m = re.search(r"Аннотация\s*\n(.+?)\n\s*Ключевые слова", text, re.DOTALL)
+        if m:
+            abstract = _join_lines(m.group(1).splitlines())
     data["abstract"] = abstract
 
-    # --- Ключевые слова: аналогично ---
-    kw_text = ""
-    m = re.search(r"Ключевые слова\s*\n(.+?)\n\s*Для цитирования", text, re.DOTALL)
+    # Ключевые слова: сначала из правой колонки
+    keywords = []
+    m = re.search(r"Ключевые слова\s*\n(.+)", right_col, re.DOTALL)
     if m:
-        kw_text = _clean(m.group(1))
-    if not kw_text:
-        for t in (left_text, right_text):
-            m = re.search(
-                r"Ключевые слова\s*\n(.+?)(?:\n\s*Для цитирования|\Z)",
-                t,
-                re.DOTALL,
-            )
-            if m:
-                kw_text = _clean(m.group(1))
-                break
-    data["keywords"] = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+        kw_text = _join_lines(m.group(1).splitlines())
+        keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+    if not keywords:
+        m = re.search(
+            r"Ключевые слова\s*\n(.+?)\n\s*Для цитирования", text, re.DOTALL
+        )
+        if m:
+            kw_text = _join_lines(m.group(1).splitlines())
+            keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_text) if w.strip()]
+    data["keywords"] = keywords
 
     data["language"] = "русский" if "Аннотация" in text else "английский"
     if not data.get("year"):
         m = re.search(r"\b(19|20)\d{2}\b", text)
         data["year"] = m.group(0) if m else ""
 
-    # Рубрика SCI: 35 = Психология
-    data["sci_value"] = "35"
+    data["sci_value"] = "35"  # Психология
     return data
 
 
@@ -176,7 +193,7 @@ def parse_pdf(pdf_path: str) -> dict:
 # ============================================================
 def js_set_value(driver, selector: str, value: str) -> bool:
     script = r"""
-    (function(sel, val) {
+    return (function(sel, val) {
         const el = document.querySelector(sel);
         if (!el) return false;
         el.focus();
@@ -193,14 +210,12 @@ def js_set_value(driver, selector: str, value: str) -> bool:
 
 def js_fill_wysiwyg(driver, textarea_id: str, value: str) -> str:
     script = r"""
-    (function(taId, val) {
+    return (function(taId, val) {
         const ta = document.getElementById(taId);
         if (!ta) return 'textarea-not-found';
 
         let root = ta.closest('.form-item__value-wrapper') || ta.parentElement;
-        const ce = root
-            ? root.querySelector('[contenteditable="true"]')
-            : null;
+        const ce = root ? root.querySelector('[contenteditable="true"]') : null;
 
         let method = 'textarea-fallback';
 
@@ -247,51 +262,78 @@ def set_input(el, value: str):
 
 
 def find_visible_field(driver, container_id: str):
-    """
-    Ищет ВИДИМОЕ поле внутри контейнера .form-item с данным id.
-    Нужно для полей с автодополнением: исходный textarea/input скрыт JS-виджетом.
-    """
+    """Ищет видимое интерактивное поле внутри контейнера .form-item."""
     try:
         container = driver.find_element(By.ID, container_id)
     except Exception:
         return None
 
+    candidates = []
     for tag in ("textarea", "input"):
-        for el in container.find_elements(By.TAG_NAME, tag):
-            try:
-                if el.is_displayed() and el.is_enabled():
-                    return el
-            except Exception:
-                continue
+        candidates.extend(container.find_elements(By.TAG_NAME, tag))
+    candidates.extend(
+        container.find_elements(By.CSS_SELECTOR, "[contenteditable='true']")
+    )
+    candidates.extend(
+        container.find_elements(
+            By.CSS_SELECTOR,
+            ".b-fieldautocomplete__input, .selectize-input, .selectize-input input, .b-tags-field input",
+        )
+    )
 
-    for el in container.find_elements(By.CSS_SELECTOR, "[contenteditable='true']"):
+    for el in candidates:
         try:
-            if el.is_displayed():
+            if el.is_displayed() and el.is_enabled():
                 return el
         except Exception:
             continue
-
     return None
 
 
-def try_click_dropdown_option(driver) -> bool:
+def try_select_suggestion(driver, text: str) -> bool:
+    """Пытается выбрать пункт автодополнения, содержащий text."""
     selectors = [
         ".selectize-dropdown-content .option",
         ".selectize-dropdown .option",
-        ".ui-autocomplete .ui-menu-item",
         ".b-fieldautocomplete__dropdown .b-fieldautocomplete__item",
         ".b-fieldautocomplete__item",
-        ".b-tags-field .b-tag-suggestion",
+        ".b-fieldtag__dropdown .b-tag-suggestion",
+        ".b-tag-suggestion",
+        ".ui-autocomplete .ui-menu-item",
+        "[role='option']",
     ]
     for sel in selectors:
         try:
             for opt in driver.find_elements(By.CSS_SELECTOR, sel):
-                if opt.is_displayed():
+                if opt.is_displayed() and text in (opt.text or ""):
                     opt.click()
                     return True
         except Exception:
             continue
-    return False
+
+    # JS fallback: клик по видимому элементу-подсказке с нужным текстом
+    js = r"""
+    return (function(txt) {
+        const nodes = Array.from(document.querySelectorAll('div,li,span,a,button'));
+        for (const n of nodes) {
+            if (!n.offsetParent) continue;
+            const t = (n.textContent || '').trim();
+            if (!t.includes(txt) || t.length > 200) continue;
+            const cls = (n.className || '').toString().toLowerCase();
+            const role = (n.getAttribute('role') || '').toLowerCase();
+            if (cls.includes('option') || cls.includes('item') ||
+                cls.includes('suggest') || role === 'option') {
+                n.click();
+                return true;
+            }
+        }
+        return false;
+    })(arguments[0])
+    """
+    try:
+        return bool(driver.execute_script(js, text))
+    except Exception:
+        return False
 
 
 # ============================================================
@@ -323,7 +365,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 
         wait = WebDriverWait(driver, 15)
 
-        # 1. Принять правила, если они есть
+        # Принять правила
         try:
             rules_btn = driver.find_element(
                 By.CSS_SELECTOR, ".b-form-article-edit-rules .btn-primary"
@@ -335,7 +377,6 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except NoSuchElementException:
             pass
 
-        # 2. Дождаться формы
         try:
             wait.until(EC.presence_of_element_located((By.ID, "form-article-edit")))
         except Exception:
@@ -344,7 +385,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         filled = 0
         total = 10
 
-        # --- Год публикации ---
+        # Год публикации
         try:
             el = driver.find_element(By.ID, "edit-publish-year")
             if el.is_displayed() and data.get("year"):
@@ -356,7 +397,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
-        # --- Название ---
+        # Название
         try:
             el = driver.find_element(By.ID, "edit-title")
             if data.get("title"):
@@ -368,7 +409,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Название: {e}")
 
-        # --- Аннотация (Toast UI) ---
+        # Аннотация (Toast UI)
         try:
             if data.get("abstract"):
                 method = js_fill_wysiwyg(driver, "edit-description", data["abstract"])
@@ -379,7 +420,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Аннотация: {e}")
 
-        # --- Соавтор(ы) ---
+        # Соавтор(ы)
         coauthor = data.get("author_full") or data.get("author_short") or ""
         if coauthor:
             try:
@@ -394,18 +435,24 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                     el.send_keys(Keys.DELETE)
                 el.send_keys(coauthor)
                 time.sleep(1.5)
-                if try_click_dropdown_option(driver):
+                if try_select_suggestion(driver, coauthor):
                     log_cb(f"✅ Соавтор выбран из подсказок: {coauthor}")
                 else:
                     el.send_keys(Keys.ENTER)
                     log_cb(f"✅ Соавтор введён (без подсказки): {coauthor}")
                 filled += 1
             except Exception as e:
-                log_cb(f"⚠ Соавтор: {e}")
+                log_cb(f"⚠ Соавтор (UI): {e}")
+                try:
+                    js_set_value(driver, "#edit-subAuthors", coauthor)
+                    filled += 1
+                    log_cb(f"✅ Соавтор введён через JS: {coauthor}")
+                except Exception as e2:
+                    log_cb(f"⚠ Соавтор (JS): {e2}")
         else:
             log_cb("⚠ Соавтор не извлечён")
 
-        # --- Журнал ---
+        # Журнал
         journal = data.get("journal", "")
         if journal:
             journal_done = False
@@ -421,7 +468,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                     el.send_keys(Keys.DELETE)
                 el.send_keys(journal)
                 time.sleep(2.0)
-                if try_click_dropdown_option(driver):
+                if try_select_suggestion(driver, journal):
                     log_cb(f"✅ Журнал выбран из справочника: {journal}")
                     journal_done = True
                 else:
@@ -432,7 +479,9 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 
             if not journal_done:
                 try:
-                    toggle = driver.find_element(By.CSS_SELECTOR, ".b-periodical-info-toggle")
+                    toggle = driver.find_element(
+                        By.CSS_SELECTOR, ".b-periodical-info-toggle"
+                    )
                     if toggle.is_displayed():
                         toggle.click()
                         time.sleep(0.7)
@@ -444,7 +493,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
             else:
                 filled += 1
 
-        # --- Рубрика SCI ---
+        # Рубрика SCI
         try:
             sel_el = driver.find_element(By.ID, "edit-sci")
             Select(sel_el).select_by_value(data.get("sci_value", "35"))
@@ -453,21 +502,23 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Рубрика SCI: {e}")
 
-        # --- Ключевые фразы ---
+        # Ключевые фразы
         try:
             keywords = data.get("keywords", [])
             if keywords:
+                val = ", ".join(keywords)
                 el = find_visible_field(driver, "element-edit-tags")
-                if el is None:
-                    raise RuntimeError("видимое поле не найдено")
-                el.click()
-                try:
-                    el.clear()
-                except Exception:
-                    el.send_keys(Keys.CONTROL, "a")
-                    el.send_keys(Keys.DELETE)
-                el.send_keys(", ".join(keywords))
-                time.sleep(0.5)
+                if el is not None:
+                    el.click()
+                    try:
+                        el.clear()
+                    except Exception:
+                        el.send_keys(Keys.CONTROL, "a")
+                        el.send_keys(Keys.DELETE)
+                    el.send_keys(val)
+                    time.sleep(0.5)
+                else:
+                    js_set_value(driver, "#edit-tags", val)
                 filled += 1
                 log_cb(f"✅ Ключевые фразы: {len(keywords)} шт.")
             else:
@@ -475,29 +526,54 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Ключевые фразы: {e}")
 
-        # --- Рубрики УДК ---
+        # Рубрики УДК
         try:
             udk_list = data.get("udk_list", [])
             if udk_list:
-                el = find_visible_field(driver, "element-edit-udk")
-                if el is None:
-                    raise RuntimeError("видимое поле не найдено")
-                el.click()
-                try:
-                    el.clear()
-                except Exception:
-                    el.send_keys(Keys.CONTROL, "a")
-                    el.send_keys(Keys.DELETE)
                 for code in udk_list:
-                    el.send_keys(code)
-                    time.sleep(1.2)
-                    if try_click_dropdown_option(driver):
-                        log_cb(f"  • УДК {code} — выбран из подсказок")
-                    else:
-                        el.send_keys(Keys.ENTER)
-                        log_cb(f"  • УДК {code} — введён вручную")
-                    el.send_keys(",")
-                    time.sleep(0.3)
+                    try:
+                        el = find_visible_field(driver, "element-edit-udk")
+                        if el is None:
+                            break
+                        el.click()
+                        try:
+                            el.clear()
+                        except Exception:
+                            el.send_keys(Keys.CONTROL, "a")
+                            el.send_keys(Keys.DELETE)
+                        el.send_keys(code)
+                        time.sleep(1.5)
+                        if try_select_suggestion(driver, code):
+                            log_cb(f"  • УДК {code} — выбран из подсказок")
+                        else:
+                            try:
+                                el = find_visible_field(driver, "element-edit-udk") or el
+                                el.send_keys(Keys.ENTER)
+                            except Exception:
+                                pass
+                            log_cb(f"  • УДК {code} — введён вручную")
+                        time.sleep(0.5)
+                    except StaleElementReferenceException:
+                        log_cb(f"  • УДК {code} — DOM перерисован, повторяю…")
+                        time.sleep(0.5)
+                        try:
+                            el = find_visible_field(driver, "element-edit-udk")
+                            if el:
+                                el.send_keys(code)
+                                time.sleep(1.2)
+                                if not try_select_suggestion(driver, code):
+                                    el.send_keys(Keys.ENTER)
+                                log_cb(f"  • УДК {code} — введён после повтора")
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        log_cb(f"  • УДК {code}: {e}")
+
+                # Страховка: пишем в исходную textarea, чтобы значение ушло в POST
+                try:
+                    js_set_value(driver, "#edit-udk", ", ".join(udk_list))
+                except Exception:
+                    pass
                 filled += 1
                 log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
             else:
@@ -505,7 +581,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ УДК: {e}")
 
-        # --- Префикс DOI ---
+        # Префикс DOI
         try:
             if data.get("doi_prefix"):
                 el = driver.find_element(By.ID, "edit-uri")
@@ -516,13 +592,15 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Префикс DOI: {e}")
 
-        # --- Библиографическая запись ---
+        # Библиографическая запись — через JS, чтобы не ловить not interactable
         try:
             if data.get("biblio"):
-                el = driver.find_element(By.ID, "edit-biblio")
-                set_input(el, data["biblio"])
-                filled += 1
-                log_cb(f"✅ Библиогр. запись: {data['biblio'][:100]}…")
+                ok = js_set_value(driver, "#edit-biblio", data["biblio"])
+                if ok:
+                    filled += 1
+                    log_cb(f"✅ Библиогр. запись (JS): {data['biblio'][:100]}…")
+                else:
+                    log_cb("⚠ Поле «Библиогр. запись» не найдено")
         except Exception as e:
             log_cb(f"⚠ Библиогр. запись: {e}")
 
