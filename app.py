@@ -11,6 +11,8 @@ if sys.stderr is None:
 import json
 import queue
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -23,8 +25,8 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
 
 
@@ -52,7 +54,7 @@ def save_settings(data: dict):
 
 
 def clean_paragraph(text: str) -> str:
-    text = re.sub(r"-\s*\n\s*", "", text)
+    text = re.sub(r"(?<=[а-яё])-\s*\n\s*(?=[а-яё])", "", text)
     text = re.sub(r"\s*\n\s*", " ", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
@@ -135,7 +137,112 @@ def parse_pdf(pdf_path: str) -> dict:
 
 
 # ============================================================
-# SELENIUM — ИСПРАВЛЕННЫЕ ХЕЛПЕРЫ
+# РАБОТА С ПРОФИЛЕМ CHROME (РЕШЕНИЕ 1)
+# ============================================================
+def is_chrome_running() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["tasklist"],
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+            text=True,
+            errors="ignore",
+        )
+        return "chrome.exe" in out.lower()
+    except Exception:
+        return False
+
+
+def get_source_chrome_user_data() -> Path | None:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return None
+    p = Path(local) / "Google" / "Chrome" / "User Data"
+    return p if p.exists() else None
+
+
+def get_profile_name(root_dir: Path) -> str:
+    ls_file = root_dir / "Local State"
+    if ls_file.exists():
+        try:
+            ls = json.loads(ls_file.read_text(encoding="utf-8", errors="ignore"))
+            name = ls.get("profile", {}).get("last_used")
+            if name:
+                return name
+        except Exception:
+            pass
+    return "Default"
+
+
+def clone_main_chrome_profile(log_cb) -> bool:
+    """
+    Копирует Local State и активную папку профиля из основного Chrome
+    в PROFILE_DIR (без кэшей), чтобы сохранить авторизацию.
+    """
+    src_root = get_source_chrome_user_data()
+    if not src_root:
+        log_cb("Основной профиль Chrome не найден — использую сохранённый профиль бота.")
+        return False
+
+    prof_name = get_profile_name(src_root)
+    src_prof = src_root / prof_name
+    if not src_prof.exists():
+        src_prof = src_root / "Default"
+        prof_name = "Default"
+
+    if not src_prof.exists():
+        log_cb(f"Не найдена папка профиля Chrome ({prof_name}).")
+        return False
+
+    if PROFILE_DIR.exists():
+        shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Копируем Local State (ключи/настройки профиля)
+    src_ls = src_root / "Local State"
+    if src_ls.exists():
+        try:
+            shutil.copy2(src_ls, PROFILE_DIR / "Local State")
+        except Exception as e:
+            log_cb(f"⚠ Не удалось скопировать Local State: {e}")
+
+    ignore = shutil.ignore_patterns(
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "GrShaderCache",
+        "ShaderCache",
+        "Service Worker",
+        "Extensions",
+        "Extension State",
+        "Local Extension Settings",
+        "Sync Extension Settings",
+        "Managed Extension Settings",
+        "OptimizationGuide*",
+        "optimization_guide*",
+        "Safe Browsing",
+        "SafetyTips",
+        "segmentation_platform",
+        "Crashpad",
+        "CrashReports",
+        "LOCK",
+        "Singleton*",
+    )
+
+    dst_prof = PROFILE_DIR / prof_name
+    try:
+        shutil.copytree(src_prof, dst_prof, ignore=ignore, dirs_exist_ok=True)
+        log_cb(f"✅ Сессия Chrome скопирована (профиль «{prof_name}»).")
+        return True
+    except Exception as e:
+        log_cb(f"⚠ Не удалось полностью скопировать профиль Chrome: {e}")
+        return (PROFILE_DIR / "Default").exists() or dst_prof.exists()
+
+
+# ============================================================
+# SELENIUM
 # ============================================================
 def find_by_label(driver, label_text: str):
     xpaths = [
@@ -157,16 +264,8 @@ def find_by_label(driver, label_text: str):
 
 
 def set_input_js(driver, el, value: str):
-    """
-    Надёжно устанавливает значение в input/textarea:
-    1. Прокручивает к элементу.
-    2. Убирает readonly/disabled.
-    3. Устанавливает значение через JS и шлёт события input/change.
-    4. Если не вышло — пробует обычный send_keys.
-    """
     driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-    time.sleep(0.3)
-
+    time.sleep(0.2)
     driver.execute_script(
         """
         arguments[0].removeAttribute('readonly');
@@ -178,48 +277,54 @@ def set_input_js(driver, el, value: str):
         el,
         value,
     )
-    try:
-        el.click()
-    except Exception:
-        pass
 
 
 def fill_rich_text(driver, label: str, value: str) -> str:
+    """
+    Исправлено: JS выполняется на верхнем уровне (без IIFE),
+    поэтому execute_script гарантированно возвращает строку, а не None.
+    """
     safe = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     js = r"""
-    (function(label, value){
+        const label = arguments[0];
+        const value = arguments[1];
         const all = Array.from(document.querySelectorAll('*'));
-        const lab = all.find(el => el.children.length===0 &&
+        const lab = all.find(el => el.children.length === 0 &&
                                    el.textContent.trim().startsWith(label));
         let root = document;
         if (lab) {
             let p = lab.parentElement;
-            while (p && !p.querySelector('[contenteditable="true"], textarea, iframe'))
+            while (p && !p.querySelector('[contenteditable="true"], textarea, iframe')) {
                 p = p.parentElement;
+            }
             if (p) root = p;
         }
         const ce = root.querySelector('[contenteditable="true"]');
         if (ce) {
             ce.scrollIntoView({block: 'center'});
             ce.innerHTML = value;
-            ce.dispatchEvent(new Event('input', {bubbles:true}));
-            ce.dispatchEvent(new Event('change', {bubbles:true}));
+            ce.dispatchEvent(new Event('input', {bubbles: true}));
+            ce.dispatchEvent(new Event('change', {bubbles: true}));
             return 'contenteditable';
         }
         const ta = root.querySelector('textarea');
         if (ta) {
             ta.scrollIntoView({block: 'center'});
             ta.value = value;
-            ta.dispatchEvent(new Event('input', {bubbles:true}));
+            ta.dispatchEvent(new Event('input', {bubbles: true}));
             return 'textarea';
         }
         return 'not-found';
-    })(arguments[0], arguments[1])
     """
-    res = driver.execute_script(js, label, safe)
-    if res != "not-found":
+    try:
+        res = driver.execute_script(js, label, safe)
+    except Exception:
+        res = None
+
+    if isinstance(res, str) and res != "not-found":
         return res
 
+    # Fallback: iframe (TinyMCE / CKEditor)
     for fr in driver.find_elements(By.TAG_NAME, "iframe"):
         try:
             driver.switch_to.frame(fr)
@@ -230,6 +335,7 @@ def fill_rich_text(driver, label: str, value: str) -> str:
             return "iframe"
         except Exception:
             driver.switch_to.default_content()
+
     return "not-found"
 
 
@@ -252,12 +358,19 @@ def dump_form_fields(driver, log_cb):
     log_cb("--- Конец списка полей ---")
 
 
-def create_driver(log_cb, use_profile=True):
+def create_driver(log_cb):
     options = webdriver.ChromeOptions()
-    if use_profile:
-        options.add_argument(f"--user-data-dir={PROFILE_DIR}")
-    else:
-        options.add_argument(f"--user-data-dir={tempfile.mkdtemp(prefix='sci_bot_')}")
+    options.add_argument(f"--user-data-dir={PROFILE_DIR}")
+
+    # Выбираем тот же профиль, что и в основном Chrome
+    prof_name = get_profile_name(PROFILE_DIR)
+    options.add_argument(f"--profile-directory={prof_name}")
+
+    # Скрываем автоматизацию (Решение 3)
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+
     options.add_argument("--start-maximized")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
@@ -267,34 +380,59 @@ def create_driver(log_cb, use_profile=True):
     local_driver = base / "chromedriver.exe"
     if local_driver.exists():
         log_cb(f"Использую локальный драйвер: {local_driver}")
-        return webdriver.Chrome(
+        driver = webdriver.Chrome(
             service=Service(executable_path=str(local_driver), log_output=os.devnull),
             options=options,
         )
+    else:
+        try:
+            log_cb("Пробую встроенный Selenium Manager…")
+            driver = webdriver.Chrome(options=options)
+        except Exception as e:
+            log_cb(f"Selenium Manager не сработал: {e}")
+            log_cb("Пробую webdriver-manager…")
+            driver = webdriver.Chrome(
+                service=Service(ChromeDriverManager().install(), log_output=os.devnull),
+                options=options,
+            )
 
+    # Подменяем navigator.webdriver
     try:
-        log_cb("Пробую встроенный Selenium Manager…")
-        return webdriver.Chrome(options=options)
-    except Exception as e:
-        log_cb(f"Selenium Manager не сработал: {e}")
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            },
+        )
+    except Exception:
+        pass
 
-    log_cb("Пробую webdriver-manager…")
-    return webdriver.Chrome(
-        service=Service(ChromeDriverManager().install(), log_output=os.devnull),
-        options=options,
-    )
+    return driver
 
 
 def fill_site(url: str, data: dict, post, done_cb):
     driver = None
     try:
+        # 1. Если открыт обычный Chrome — предупреждаем и ждём, пока пользователь его закроет
+        if is_chrome_running():
+            ev = threading.Event()
+            post((
+                "ask",
+                "Закройте Chrome",
+                "Для переноса вашей авторизации с основного Chrome "
+                "закройте все его окна и нажмите ОК.\n\n"
+                "После этого программа скопирует профиль и откроет новый Chrome.",
+                ev,
+            ))
+            ev.wait()
+
+        # 2. Копируем профиль основного Chrome
+        post(("log", "Копирую сессию из основного Chrome…"))
+        clone_main_chrome_profile(lambda m: post(("log", m)))
+
+        # 3. Запускаем Chrome
         post(("log", "Запускаю Chrome…"))
-        try:
-            driver = create_driver(lambda m: post(("log", m)), use_profile=True)
-        except Exception as e:
-            post(("log", f"Не удалось запустить с сохранённым профилем: {e}"))
-            post(("log", "Пробую временный профиль…"))
-            driver = create_driver(lambda m: post(("log", m)), use_profile=False)
+        driver = create_driver(lambda m: post(("log", m)))
 
         post(("log", f"Chrome запущен. Открываю {url}"))
         driver.get(url)
@@ -303,9 +441,9 @@ def fill_site(url: str, data: dict, post, done_cb):
         post((
             "ask",
             "Готово?",
-            "Chrome открыт.\n\n"
-            "1. Войдите на сайт, если нужно.\n"
-            "2. Откройте форму «Загрузка статьи: шаг 2».\n"
+            "Chrome открыт с вашим профилем.\n\n"
+            "1. Если сайт всё же попросит войти — войдите.\n"
+            "2. Убедитесь, что открыта форма «Загрузка статьи: шаг 2».\n"
             "3. Нажмите ОК — начнётся заполнение.",
             ev,
         ))
@@ -337,25 +475,27 @@ def fill_site(url: str, data: dict, post, done_cb):
         else:
             post(("log", "  ⚠ аннотация пустая"))
 
-        # Соавтор
+        # Соавтор(ы): сначала простое поле, потом кнопка "+"
         coauthor = data.get("author_full") or data.get("author_short")
         if coauthor:
-            try:
-                btn = driver.find_element(
-                    By.XPATH,
-                    "//*[contains(normalize-space(.),'Соавтор')]/..//button"
-                    " | //*[contains(normalize-space(.),'Соавтор')]/..//a",
-                )
-                btn.click()
-                time.sleep(1)
-                inp = find_by_label(driver, "Соавтор")
-                if inp:
-                    set_input_js(driver, inp, coauthor)
-                    post(("log", f"  • Соавтор: {coauthor}"))
-                else:
-                    post(("log", "  ⚠ поле соавтора не найдено"))
-            except Exception as e:
-                post(("log", f"  ⚠ соавтор не добавлен: {e}"))
+            inp = find_by_label(driver, "Соавтор")
+            if not inp:
+                try:
+                    btn = driver.find_element(
+                        By.XPATH,
+                        "//*[contains(normalize-space(.),'Соавтор')]/..//button"
+                        " | //*[contains(normalize-space(.),'Соавтор')]/..//a",
+                    )
+                    btn.click()
+                    time.sleep(1)
+                    inp = find_by_label(driver, "Соавтор")
+                except Exception:
+                    pass
+            if inp:
+                set_input_js(driver, inp, coauthor)
+                post(("log", f"  • Соавтор: {coauthor}"))
+            else:
+                post(("log", "  ⚠ поле соавтора не найдено"))
 
         # Журнал
         el = find_by_label(driver, "Журнал")
@@ -381,14 +521,32 @@ def fill_site(url: str, data: dict, post, done_cb):
         else:
             post(("log", "  ⚠ поле «Ключевые фразы» не найдено"))
 
+        # Если что-то не нашли — выводим список полей в лог
+        if "not-found" in locals() or True:
+            dump_form_fields(driver, lambda m: post(("log", m)))
+
         post(("log", "✅ Поля заполнены. Проверьте и сохраните форму вручную."))
         ev2 = threading.Event()
-        post(("ask", "Готово", "Поля заполнены.\nПроверьте и сохраните форму вручную.\n\nНажмите ОК, чтобы закрыть Chrome.", ev2))
+        post((
+            "ask",
+            "Готово",
+            "Поля заполнены.\nПроверьте и сохраните форму вручную.\n\n"
+            "Нажмите ОК, чтобы закрыть Chrome.",
+            ev2,
+        ))
         ev2.wait()
 
     except Exception as e:
         post(("log", f"❌ Ошибка: {e}"))
-        post(("error", str(e)))
+        ev_err = threading.Event()
+        post((
+            "ask",
+            "Ошибка",
+            f"Произошла ошибка:\n{e}\n\n"
+            "Окно Chrome останется открытым, пока вы не нажмёте ОК.",
+            ev_err,
+        ))
+        ev_err.wait()
     finally:
         if driver is not None:
             try:
@@ -405,7 +563,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("SCI Bot — загрузка статьи")
-        self.geometry("800x620")
+        self.geometry("820x640")
         self.minsize(640, 480)
         self.settings = load_settings()
         self.q = queue.Queue()
@@ -422,13 +580,24 @@ class App(tk.Tk):
         tk.Entry(self, textvariable=self.url_var).pack(fill="x", padx=10)
 
         self.btn = tk.Button(
-            self, text="▶  Заполнить форму", command=self.run,
-            bg="#2e7d32", fg="white", height=2, font=("Arial", 11, "bold"),
+            self,
+            text="▶  Заполнить форму",
+            command=self.run,
+            bg="#2e7d32",
+            fg="white",
+            height=2,
+            font=("Arial", 11, "bold"),
         )
         self.btn.pack(fill="x", padx=10, pady=10)
 
         tk.Label(self, text="Лог:").pack(anchor="w", padx=10)
-        self.log = scrolledtext.ScrolledText(self, height=20, state="disabled", font=("Consolas", 10), wrap="word")
+        self.log = scrolledtext.ScrolledText(
+            self,
+            height=20,
+            state="disabled",
+            font=("Consolas", 10),
+            wrap="word",
+        )
         self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.after(100, self._poll)
@@ -459,13 +628,17 @@ class App(tk.Tk):
         self.log.config(state="disabled")
 
     def pick_pdf(self):
-        p = filedialog.askopenfilename(title="Выберите PDF статьи", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
+        p = filedialog.askopenfilename(
+            title="Выберите PDF статьи",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
         if p:
             self.pdf_var.set(p)
 
     def run(self):
         pdf = self.pdf_var.get().strip()
         url = self.url_var.get().strip()
+
         if not pdf or not Path(pdf).exists():
             messagebox.showerror("Ошибка", "Выберите PDF-файл")
             return
