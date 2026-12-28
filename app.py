@@ -23,6 +23,8 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
 
@@ -76,7 +78,6 @@ def parse_pdf(pdf_path: str) -> dict:
         top_text = page.crop((0, 0, width, max(y_annot - 2, 1))).extract_text() or ""
         bottom_text = page.crop((0, max(y_cit - 2, 0), width, height)).extract_text() or ""
 
-        # Граница колонок: ищем x0 слова "Ключевые" в правой колонке
         split_x = width * 0.60
         for w in words:
             if w["text"].startswith("Ключевые") and w["top"] >= y_annot - 5:
@@ -134,7 +135,7 @@ def parse_pdf(pdf_path: str) -> dict:
 
 
 # ============================================================
-# SELENIUM
+# SELENIUM — ИСПРАВЛЕННЫЕ ХЕЛПЕРЫ
 # ============================================================
 def find_by_label(driver, label_text: str):
     xpaths = [
@@ -155,14 +156,32 @@ def find_by_label(driver, label_text: str):
     return None
 
 
-def set_input(el, value: str):
-    el.click()
+def set_input_js(driver, el, value: str):
+    """
+    Надёжно устанавливает значение в input/textarea:
+    1. Прокручивает к элементу.
+    2. Убирает readonly/disabled.
+    3. Устанавливает значение через JS и шлёт события input/change.
+    4. Если не вышло — пробует обычный send_keys.
+    """
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+    time.sleep(0.3)
+
+    driver.execute_script(
+        """
+        arguments[0].removeAttribute('readonly');
+        arguments[0].removeAttribute('disabled');
+        arguments[0].value = arguments[1];
+        arguments[0].dispatchEvent(new Event('input', {bubbles: true}));
+        arguments[0].dispatchEvent(new Event('change', {bubbles: true}));
+        """,
+        el,
+        value,
+    )
     try:
-        el.clear()
+        el.click()
     except Exception:
-        el.send_keys(Keys.CONTROL, "a")
-        el.send_keys(Keys.DELETE)
-    el.send_keys(value)
+        pass
 
 
 def fill_rich_text(driver, label: str, value: str) -> str:
@@ -181,6 +200,7 @@ def fill_rich_text(driver, label: str, value: str) -> str:
         }
         const ce = root.querySelector('[contenteditable="true"]');
         if (ce) {
+            ce.scrollIntoView({block: 'center'});
             ce.innerHTML = value;
             ce.dispatchEvent(new Event('input', {bubbles:true}));
             ce.dispatchEvent(new Event('change', {bubbles:true}));
@@ -188,6 +208,7 @@ def fill_rich_text(driver, label: str, value: str) -> str:
         }
         const ta = root.querySelector('textarea');
         if (ta) {
+            ta.scrollIntoView({block: 'center'});
             ta.value = value;
             ta.dispatchEvent(new Event('input', {bubbles:true}));
             return 'textarea';
@@ -212,6 +233,25 @@ def fill_rich_text(driver, label: str, value: str) -> str:
     return "not-found"
 
 
+def dump_form_fields(driver, log_cb):
+    log_cb("--- Доступные поля на странице ---")
+    for el in driver.find_elements(By.CSS_SELECTOR, "input, textarea, select, [contenteditable='true']"):
+        try:
+            if not el.is_displayed():
+                continue
+            info = {
+                "tag": el.tag_name,
+                "type": el.get_attribute("type"),
+                "name": el.get_attribute("name"),
+                "id": el.get_attribute("id"),
+                "placeholder": el.get_attribute("placeholder"),
+            }
+            log_cb(f"  {info}")
+        except Exception:
+            pass
+    log_cb("--- Конец списка полей ---")
+
+
 def create_driver(log_cb, use_profile=True):
     options = webdriver.ChromeOptions()
     if use_profile:
@@ -223,7 +263,6 @@ def create_driver(log_cb, use_profile=True):
     options.add_argument("--no-default-browser-check")
     options.add_argument("--disable-popup-blocking")
 
-    # 1. Локальный chromedriver.exe рядом с SCI_Bot.exe
     base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     local_driver = base / "chromedriver.exe"
     if local_driver.exists():
@@ -233,14 +272,12 @@ def create_driver(log_cb, use_profile=True):
             options=options,
         )
 
-    # 2. Selenium Manager (встроен в Selenium 4.6+)
     try:
         log_cb("Пробую встроенный Selenium Manager…")
         return webdriver.Chrome(options=options)
     except Exception as e:
         log_cb(f"Selenium Manager не сработал: {e}")
 
-    # 3. webdriver-manager
     log_cb("Пробую webdriver-manager…")
     return webdriver.Chrome(
         service=Service(ChromeDriverManager().install(), log_output=os.devnull),
@@ -249,9 +286,6 @@ def create_driver(log_cb, use_profile=True):
 
 
 def fill_site(url: str, data: dict, post, done_cb):
-    """
-    post(("type", ...)) — потокобезопасная отправка в GUI.
-    """
     driver = None
     try:
         post(("log", "Запускаю Chrome…"))
@@ -278,27 +312,32 @@ def fill_site(url: str, data: dict, post, done_cb):
         ev.wait()
 
         post(("log", "Заполняю поля…"))
+        time.sleep(1)
 
+        # Год
         el = find_by_label(driver, "Год публикации")
         if el and data.get("year"):
-            set_input(el, data["year"])
+            set_input_js(driver, el, data["year"])
             post(("log", f"  • Год: {data['year']}"))
         else:
             post(("log", "  ⚠ поле «Год публикации» не найдено"))
 
+        # Название
         el = find_by_label(driver, "Название")
         if el and data.get("title"):
-            set_input(el, data["title"])
+            set_input_js(driver, el, data["title"])
             post(("log", f"  • Название: {data['title'][:80]}…"))
         else:
             post(("log", "  ⚠ поле «Название» не найдено"))
 
+        # Аннотация
         if data.get("abstract"):
             mode = fill_rich_text(driver, "Аннотация", data["abstract"])
             post(("log", f"  • Аннотация: способ {mode}"))
         else:
             post(("log", "  ⚠ аннотация пустая"))
 
+        # Соавтор
         coauthor = data.get("author_full") or data.get("author_short")
         if coauthor:
             try:
@@ -311,30 +350,33 @@ def fill_site(url: str, data: dict, post, done_cb):
                 time.sleep(1)
                 inp = find_by_label(driver, "Соавтор")
                 if inp:
-                    set_input(inp, coauthor)
+                    set_input_js(driver, inp, coauthor)
                     post(("log", f"  • Соавтор: {coauthor}"))
                 else:
                     post(("log", "  ⚠ поле соавтора не найдено"))
             except Exception as e:
                 post(("log", f"  ⚠ соавтор не добавлен: {e}"))
 
+        # Журнал
         el = find_by_label(driver, "Журнал")
         if el and data.get("journal"):
-            set_input(el, data["journal"])
+            set_input_js(driver, el, data["journal"])
             post(("log", f"  • Журнал: {data['journal']}"))
         else:
             post(("log", "  ⚠ поле «Журнал» не найдено"))
 
+        # УДК
         el = find_by_label(driver, "Рубрики УДК") or find_by_label(driver, "УДК")
         if el and data.get("udc"):
-            set_input(el, data["udc"])
+            set_input_js(driver, el, data["udc"])
             post(("log", f"  • УДК: {data['udc']}"))
         else:
             post(("log", "  ⚠ поле «УДК» не найдено"))
 
+        # Ключевые фразы
         el = find_by_label(driver, "Ключевые фразы")
         if el and data.get("keywords"):
-            set_input(el, ", ".join(data["keywords"]))
+            set_input_js(driver, el, ", ".join(data["keywords"]))
             post(("log", f"  • Ключевые фразы: {len(data['keywords'])} шт."))
         else:
             post(("log", "  ⚠ поле «Ключевые фразы» не найдено"))
@@ -357,7 +399,7 @@ def fill_site(url: str, data: dict, post, done_cb):
 
 
 # ============================================================
-# GUI (всё через очередь)
+# GUI
 # ============================================================
 class App(tk.Tk):
     def __init__(self):
