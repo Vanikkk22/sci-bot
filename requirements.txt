@@ -2,3 +2,4 @@ pdfplumber
 selenium
 webdriver-manager
 pyinstaller
+openai
