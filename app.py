@@ -107,42 +107,6 @@ def _join_lines(lines) -> str:
     return _clean(" ".join(out))
 
 
-def split_columns(page):
-    try:
-        words = page.extract_words()
-    except Exception:
-        return "", ""
-    if not words:
-        return "", ""
-    mid = page.width / 2
-    lines_map = defaultdict(list)
-    for w in words:
-        top_key = round(w["top"] / 3) * 3
-        lines_map[top_key].append(w)
-    left_lines, right_lines = [], []
-    for top in sorted(lines_map):
-        line_words = sorted(lines_map[top], key=lambda w: w["x0"])
-        left_part = [w for w in line_words if (w["x0"] + w["x1"]) / 2 < mid]
-        right_part = [w for w in line_words if (w["x0"] + w["x1"]) / 2 >= mid]
-        if left_part:
-            left_lines.append(" ".join(w["text"] for w in left_part))
-        if right_part:
-            right_lines.append(" ".join(w["text"] for w in right_part))
-    return "\n".join(left_lines), "\n".join(right_lines)
-
-
-def _stop_at_markers(text: str) -> str:
-    for pat in [
-        r"\s+©",
-        r"\s+Для цитирования",
-        r"\s+Статья доступна",
-        r"\s+CC BY",
-        r"\s+Creative Commons",
-    ]:
-        text = re.split(pat, text, maxsplit=1)[0]
-    return text
-
-
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
         text = "\n".join((p.extract_text() or "") for p in pdf.pages[:2])
@@ -224,14 +188,13 @@ def parse_pdf(pdf_path: str) -> dict:
 
 
 # ============================================================
-# JS-ПОМОЩНИКИ
+# JS / SELENIUM ПОМОЩНИКИ
 # ============================================================
 def js_set_value(driver, selector: str, value: str) -> bool:
     script = r"""
     return (function(sel, val) {
         const el = document.querySelector(sel);
         if (!el) return false;
-        el.focus();
         try { el.value = val; } catch(e) {}
         el.dispatchEvent(new Event('input', {bubbles: true}));
         el.dispatchEvent(new Event('change', {bubbles: true}));
@@ -243,42 +206,47 @@ def js_set_value(driver, selector: str, value: str) -> bool:
     return bool(driver.execute_script(script, selector, value))
 
 
-def js_fill_wysiwyg(driver, textarea_id: str, value: str) -> str:
-    script = r"""
-    return (function(taId, val) {
-        const ta = document.getElementById(taId);
-        if (!ta) return 'textarea-not-found';
-        let root = ta.closest('.form-item__value-wrapper') || ta.parentElement;
-        const ce = root ? root.querySelector('[contenteditable="true"]') : null;
-        let method = 'textarea-fallback';
-        if (ce) {
-            ce.focus();
-            try {
-                document.execCommand('selectAll', false, null);
-                document.execCommand('delete', false, null);
-                document.execCommand('insertText', false, val);
-                method = 'contenteditable-execCommand';
-            } catch (e) {
-                const safe = val.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-                ce.innerHTML = safe.split(/\n+/).map(p => '<p>' + p + '</p>').join('');
-                method = 'contenteditable-innerHTML';
-            }
-            ce.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: val}));
-            ce.dispatchEvent(new Event('change', {bubbles: true}));
-            ce.dispatchEvent(new Event('blur', {bubbles: true}));
-        }
-        ta.value = val;
-        ta.dispatchEvent(new Event('input', {bubbles: true}));
-        ta.dispatchEvent(new Event('change', {bubbles: true}));
-        ta.dispatchEvent(new Event('blur', {bubbles: true}));
-        if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
-        return method;
-    })(arguments[0], arguments[1])
+def fill_toastui_selenium(driver, textarea_id: str, value: str) -> str:
     """
-    return driver.execute_script(script, textarea_id, value)
+    Заполняет редактор Toast UI (ProseMirror) нативными действиями Selenium,
+    а затем синхронизирует скрытую textarea. НЕ использует execCommand.
+    """
+    try:
+        ta = driver.find_element(By.ID, textarea_id)
+    except Exception:
+        return "textarea-not-found"
+
+    try:
+        group = ta.find_element(
+            By.XPATH, "./ancestor::div[contains(@class,'form-item')][1]"
+        )
+        ce = group.find_element(
+            By.CSS_SELECTOR,
+            ".toastui-editor-ww-container .ProseMirror, "
+            ".ProseMirror[contenteditable='true'], "
+            "[contenteditable='true']",
+        )
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", ce)
+        time.sleep(0.3)
+        ce.click()
+        time.sleep(0.2)
+        ce.send_keys(Keys.CONTROL, "a")
+        ce.send_keys(Keys.DELETE)
+        ce.send_keys(value)
+        time.sleep(0.4)
+        # Синхронизируем textarea, чтобы форма точно отправила значение
+        js_set_value(driver, f"#{textarea_id}", value)
+        return "toastui-selenium"
+    except Exception as e:
+        # Fallback: заполняем textarea и шлём события
+        js_set_value(driver, f"#{textarea_id}", value)
+        return f"textarea-fallback ({e})"
 
 
-def set_input(el, value: str):
+def set_input_selenium(driver, element_id: str, value: str):
+    el = driver.find_element(By.ID, element_id)
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+    time.sleep(0.2)
     el.click()
     try:
         el.clear()
@@ -402,47 +370,39 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 
         # Год
         try:
-            el = driver.find_element(By.ID, "edit-publish-year")
-            if el.is_displayed() and data.get("year"):
-                set_input(el, data["year"])
+            if data.get("year"):
+                set_input_selenium(driver, "edit-publish-year", data["year"])
                 filled += 1
                 log_cb(f"✅ Год публикации: {data['year']}")
             else:
-                log_cb("⚠ Поле «Год публикации» не найдено/не видно")
+                log_cb("⚠ Год публикации пустой")
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
-        # Название (отдельно от аннотации!)
-        try:
-            title_val = (data.get("title") or "").strip()
-            if title_val:
-                js_set_value(driver, "#edit-title", title_val)
-                try:
-                    el = driver.find_element(By.ID, "edit-title")
-                    el.click()
-                    el.send_keys(Keys.CONTROL, "a")
-                    el.send_keys(Keys.DELETE)
-                    el.send_keys(title_val)
-                except Exception:
-                    pass
-                filled += 1
-                log_cb(f"✅ Название: {title_val[:80]}…")
-            else:
-                log_cb("⚠ Название пустое в PDF")
-        except Exception as e:
-            log_cb(f"⚠ Название: {e}")
-
-        # Аннотация (Toast UI)
+        # Аннотация (Toast UI) — заполняем ДО названия или аккуратно, чтобы не задеть title
         try:
             abs_val = (data.get("abstract") or "").strip()
             if abs_val:
-                method = js_fill_wysiwyg(driver, "edit-description", abs_val)
+                method = fill_toastui_selenium(driver, "edit-description", abs_val)
                 filled += 1
                 log_cb(f"✅ Аннотация заполнена ({method})")
             else:
                 log_cb("⚠ Аннотация пустая в PDF")
         except Exception as e:
             log_cb(f"⚠ Аннотация: {e}")
+
+        # Название — заполняем отдельно, с проверкой
+        try:
+            title_val = (data.get("title") or "").strip()
+            if title_val:
+                set_input_selenium(driver, "edit-title", title_val)
+                js_set_value(driver, "#edit-title", title_val)
+                filled += 1
+                log_cb(f"✅ Название: {title_val[:80]}…")
+            else:
+                log_cb("⚠ Название пустое в PDF")
+        except Exception as e:
+            log_cb(f"⚠ Название: {e}")
 
         # Соавтор
         coauthor = data.get("author_full") or data.get("author_short") or ""
@@ -547,19 +507,22 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Ключевые фразы: {e}")
 
-        # УДК
+        # УДК — вводим по одному коду, не стирая предыдущие теги
         try:
             udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
             if udk_list:
-                js_set_value(driver, "#edit-udk", ", ".join(udk_list))
                 for code in udk_list:
                     try:
                         el = find_visible_field(driver, "element-edit-udk")
                         if el is None:
                             break
+                        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+                        time.sleep(0.2)
                         el.click()
-                        el.send_keys(Keys.CONTROL, "a")
-                        el.send_keys(Keys.DELETE)
+                        try:
+                            el.clear()
+                        except Exception:
+                            pass
                         el.send_keys(code)
                         time.sleep(1.2)
                         if try_select_suggestion(driver, code):
@@ -570,6 +533,11 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                         time.sleep(0.4)
                     except Exception as e:
                         log_cb(f"  • УДК {code}: {e}")
+                cur = driver.execute_script(
+                    "return document.getElementById('edit-udk') ? document.getElementById('edit-udk').value : '';"
+                )
+                if cur and not all(c in cur for c in udk_list):
+                    js_set_value(driver, "#edit-udk", ", ".join(udk_list))
                 filled += 1
                 log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
             else:
@@ -580,11 +548,9 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         # Префикс DOI
         try:
             if data.get("doi_prefix"):
-                el = driver.find_element(By.ID, "edit-uri")
-                if el.is_displayed():
-                    set_input(el, data["doi_prefix"])
-                    filled += 1
-                    log_cb(f"✅ Префикс DOI: {data['doi_prefix']}")
+                set_input_selenium(driver, "edit-uri", data["doi_prefix"])
+                filled += 1
+                log_cb(f"✅ Префикс DOI: {data['doi_prefix']}")
         except Exception as e:
             log_cb(f"⚠ Префикс DOI: {e}")
 
@@ -706,9 +672,9 @@ class App(tk.Tk):
         )
 
         hint = (
-            "GigaChat AI Studio:\n"
+            "GigaChat AI Studio (экономная):\n"
             "  Base URL: https://api.aistudio.giga.chat/v1\n"
-            "  Модель:   GigaChat-4-37B-A4B (или GigaChat-4-708B-A41B)\n\n"
+            "  Модель:   GigaChat-4-37B-A4B\n\n"
             "OpenAI: https://api.openai.com/v1, модель gpt-4o-mini\n"
             "Ollama: http://localhost:11434/v1, модель qwen2.5:7b"
         )
