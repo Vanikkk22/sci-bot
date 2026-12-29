@@ -39,6 +39,8 @@ SYSTEM_PROMPT = """Ты — эксперт по научным публикац�
 - keywords: список ключевых слов/фраз (каждая фраза отдельно)
 - biblio: библиографическая запись (ГОСТ)
 - elibraryid: eLIBRARY ID (если есть)
+- references: ПОЛНЫЙ список литературы из раздела «Список литературы» / «Литература» / «Библиография» / «References». Сохрани нумерацию и структуру, каждую ссылку с новой строки (\\n). Если списка нет — пустая строка.
+- content: текстовый фрагмент статьи (1–2 абзаца из основного текста, например из «Введения» или начала статьи, БЕЗ аннотации и БЕЗ списка литературы), длиной примерно 800–1500 символов.
 
 Правила:
 - Не придумывай данные, которых нет в тексте.
@@ -109,10 +111,25 @@ SCI_STEMS = {
 }
 
 
-def extract_text_for_llm(pdf_path: str, max_pages: int = 6) -> str:
+def extract_text_for_llm(pdf_path: str, max_pages: int = 20) -> str:
+    """Берёт текст из начала и конца статьи, чтобы захватить и аннотацию, и список литературы."""
     with pdfplumber.open(pdf_path) as pdf:
-        n = min(len(pdf.pages), max_pages)
-        return "\n\n".join((pdf.pages[i].extract_text() or "") for i in range(n))
+        n = len(pdf.pages)
+        if n == 0:
+            return ""
+        # Если страниц немного — берём все, иначе начало и конец
+        if n <= max_pages:
+            full = "\n\n".join((p.extract_text() or "") for p in pdf.pages)
+        else:
+            head_n = max_pages // 2
+            tail_n = max_pages - head_n
+            head = "\n\n".join((pdf.pages[i].extract_text() or "") for i in range(head_n))
+            tail = "\n\n".join((pdf.pages[n - tail_n + i].extract_text() or "") for i in range(tail_n))
+            full = head + "\n\n[...СЕРЕДИНА СТАТЬИ ПРОПУЩЕНА...]\n\n" + tail
+
+    if len(full) > 35000:
+        full = full[:20000] + "\n\n[...СЕРЕДИНА ПРОПУЩЕНА...]\n\n" + full[-14000:]
+    return full
 
 
 def _get_client(base_url: Optional[str], api_key: Optional[str]):
@@ -164,13 +181,11 @@ def extract_with_llm(
     model: str = "GigaChat-4-37B-A4B",
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    max_pages: int = 6,
+    max_pages: int = 20,
 ) -> Tuple[Optional[dict], Optional[str]]:
     text = extract_text_for_llm(pdf_path, max_pages)
     if len(text.strip()) < 100:
         return None, "PDF без текстового слоя (нужен OCR)"
-    if len(text) > 20000:
-        text = text[:20000]
 
     client = _get_client(base_url, api_key)
     messages = [
@@ -329,6 +344,26 @@ def normalize_llm_data(raw: dict) -> dict:
 
     out["biblio"] = str(raw.get("biblio") or "").strip()
     out["elibraryid"] = str(raw.get("elibraryid") or "").strip()
+
+    # Новые поля: список литературы и текстовый фрагмент
+    lit = (
+        raw.get("references")
+        or raw.get("lit")
+        or raw.get("bibliography")
+        or ""
+    )
+    if isinstance(lit, list):
+        lit = "\n".join(str(x).strip() for x in lit if str(x).strip())
+    out["lit"] = str(lit).strip()
+
+    content_snip = (
+        raw.get("content")
+        or raw.get("text_snippet")
+        or raw.get("fragment")
+        or ""
+    )
+    out["content"] = re.sub(r"\s+\n", "\n", str(content_snip)).strip()
+
     return out
 
 
@@ -337,14 +372,16 @@ def extract_llm_cached(
     model: str,
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    max_pages: int = 6,
+    max_pages: int = 20,
     use_cache: bool = True,
 ) -> Tuple[Optional[dict], Optional[str]]:
     cache = Path(pdf_path).with_suffix(".llm.json")
     if use_cache and cache.exists():
         try:
             raw = json.loads(cache.read_text(encoding="utf-8"))
-            return normalize_llm_data(raw), None
+            # Если в старом кэше нет новых полей lit/content — перезапрашиваем LLM
+            if "lit" in raw and "content" in raw:
+                return normalize_llm_data(raw), None
         except Exception:
             pass
     data, err = extract_with_llm(pdf_path, model, base_url, api_key, max_pages)
@@ -388,5 +425,7 @@ def to_legacy_fields(llm_data: dict) -> dict:
         "bbk": llm_data.get("bbk", []),
         "grnti": llm_data.get("grnti", []),
         "elibraryid": llm_data.get("elibraryid", ""),
+        "lit": llm_data.get("lit", ""),
+        "content": llm_data.get("content", ""),
         "_source": "llm",
     }
