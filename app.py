@@ -17,7 +17,10 @@ import pdfplumber
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.webdriver import WebDriver as ChromeWebDriver
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
@@ -408,6 +411,7 @@ def find_visible_field(driver, container_id: str):
 
 def try_select_suggestion(driver, text: str) -> bool:
     selectors = [
+        "#element-edit-udk .selectize-dropdown-content .option",
         ".selectize-dropdown-content .option",
         ".selectize-dropdown .option",
         ".b-fieldautocomplete__dropdown .b-fieldautocomplete__item",
@@ -421,20 +425,63 @@ def try_select_suggestion(driver, text: str) -> bool:
         try:
             for opt in driver.find_elements(By.CSS_SELECTOR, sel):
                 if opt.is_displayed() and text in (opt.text or ""):
-                    opt.click()
+                    driver.execute_script("""
+                        const el = arguments[0];
+                        el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window}));
+                        el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: window}));
+                        el.click();
+                    """, opt)
                     return True
         except Exception:
             continue
-    return False
+    js = r"""
+    return (function(txt) {
+        const nodes = Array.from(document.querySelectorAll('div,li,span,a,button'));
+        for (const n of nodes) {
+            if (!n.offsetParent) continue;
+            const t = (n.textContent || '').trim();
+            if (!t.includes(txt) || t.length > 200) continue;
+            const cls = (n.className || '').toString().toLowerCase();
+            const role = (n.getAttribute('role') || '').toLowerCase();
+            if (cls.includes('option') || cls.includes('suggest') || role === 'option') {
+                n.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window}));
+                n.click();
+                return true;
+            }
+        }
+        return false;
+    })(arguments[0])
+    """
+    try:
+        return bool(driver.execute_script(js, text))
+    except Exception:
+        return False
+
+
+def get_udk_dom_items(driver) -> list:
+    """Возвращает список текстов/значений выбранных в DOM тегов УДК."""
+    items = driver.execute_script(r"""
+    return (function() {
+        const group = document.getElementById('element-edit-udk');
+        if (!group) return [];
+        const nodes = group.querySelectorAll('.selectize-input .item');
+        return Array.from(nodes).map(n => (n.getAttribute('data-value') || n.textContent || '').trim());
+    })()
+    """)
+    return items or []
 
 
 def fill_udk(driver, udk_list, log_cb):
     """
-    Заполняет поле УДК (Selectize.js / XSelectize на sci.ru).
-    1) Ищет инстанс Selectize через jQuery-данные и через API добавляет опции и теги.
-    2) Если инстанс не найден — пробует UI-ввод и выбор из подсказок.
-    3) Последний fallback — DOM-вставка тегов .item + запись в textarea#edit-udk.
+    Заполняет поле «Рубрики УДК» (Selectize.js / XSelectize на sci.ru).
     """
+    # 0. Что уже есть в DOM (на случай повторного запуска)
+    current = get_udk_dom_items(driver)
+    if current and all(any(c in v for v in current) for c in udk_list):
+        log_cb(f"  • УДК уже заполнены в форме: {', '.join(current)}")
+        return {"ok": True, "method": "already-filled"}
+
+    # 1. Пробуем через Selectize API с правильными valueField/labelField и проверкой DOM
     res = driver.execute_script(r"""
     return (function(taId, codes) {
         const ta = document.getElementById(taId);
@@ -457,16 +504,6 @@ def fill_udk(driver, udk_list, log_cb):
                     if (d.selectize && (typeof d.selectize.setValue === 'function' || typeof d.selectize.addItem === 'function')) return d.selectize;
                     if (d.instance && (typeof d.instance.setValue === 'function' || typeof d.instance.addItem === 'function')) return d.instance;
                 }
-                const all = $ta.data();
-                if (all) {
-                    for (const k in all) {
-                        const v = all[k];
-                        if (!v || typeof v !== 'object') continue;
-                        if (typeof v.setValue === 'function' || typeof v.addItem === 'function') return v;
-                        if (v.selectize && (typeof v.selectize.setValue === 'function' || typeof v.selectize.addItem === 'function')) return v.selectize;
-                        if (v.instance && (typeof v.instance.setValue === 'function' || typeof v.instance.addItem === 'function')) return v.instance;
-                    }
-                }
                 const $wrap = $ta.closest('.b-xselectize-element');
                 if ($wrap.length) {
                     const wd = $wrap.data();
@@ -480,63 +517,48 @@ def fill_udk(driver, udk_list, log_cb):
                     }
                 }
             }
-            if (window.XSelectize) {
-                try {
-                    if (typeof XSelectize.getInstance === 'function') {
-                        const i = XSelectize.getInstance(ta);
-                        if (i && (typeof i.setValue === 'function' || typeof i.addItem === 'function')) return i;
-                    }
-                    if (typeof XSelectize.get === 'function') {
-                        const i2 = XSelectize.get(ta);
-                        if (i2 && (typeof i2.setValue === 'function' || typeof i2.addItem === 'function')) return i2;
-                    }
-                } catch(e) {}
-            }
             return null;
         }
 
         const inst = findInst();
-        if (!inst) {
-            return {ok: false, method: 'instance-not-found'};
-        }
+        if (!inst) return {ok: false, method: 'instance-not-found'};
+
+        const vf = (inst.settings && inst.settings.valueField) ? inst.settings.valueField : 'value';
+        const lf = (inst.settings && inst.settings.labelField) ? inst.settings.labelField : 'text';
 
         try {
             if (!inst.options) inst.options = {};
+            try { if (typeof inst.clear === 'function') inst.clear(true); } catch(e) {}
             codes.forEach(c => {
                 if (!inst.options[c]) {
+                    const opt = {};
+                    opt[vf] = c;
+                    opt[lf] = c;
                     if (typeof inst.addOption === 'function') {
-                        inst.addOption({value: c, text: c});
+                        inst.addOption(opt, true);
                     } else {
-                        inst.options[c] = {value: c, text: c};
+                        inst.options[c] = opt;
                     }
                 }
             });
-            try {
-                if (typeof inst.clear === 'function') inst.clear(false);
-            } catch(e) {}
-            try {
-                if (typeof inst.setValue === 'function') {
-                    inst.setValue(codes, false);
-                } else if (typeof inst.addItem === 'function') {
-                    codes.forEach(c => {
-                        try { inst.addItem(c, false); } catch(e) {}
-                    });
-                }
-            } catch(e) {
-                if (typeof inst.addItem === 'function') {
-                    codes.forEach(c => {
-                        try { inst.addItem(c, false); } catch(e) {}
-                    });
-                }
+            if (typeof inst.setValue === 'function') {
+                inst.setValue(codes, true);
+            } else if (typeof inst.addItem === 'function') {
+                codes.forEach(c => { try { inst.addItem(c, true); } catch(e) {} });
             }
             if (typeof inst.refreshItems === 'function') inst.refreshItems();
             if (typeof inst.refreshState === 'function') inst.refreshState();
             if (typeof inst.updateOriginalInput === 'function') inst.updateOriginalInput();
-            ta.value = codes.join(', ');
-            ta.dispatchEvent(new Event('input', {bubbles: true}));
-            ta.dispatchEvent(new Event('change', {bubbles: true}));
-            if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
-            return {ok: true, method: 'selectize-api'};
+
+            const group = ta.closest('.form-item') || ta.parentElement;
+            const domItems = group ? Array.from(group.querySelectorAll('.selectize-input .item')) : [];
+            const domValues = domItems.map(n => (n.getAttribute('data-value') || n.textContent || '').trim());
+            const allRendered = codes.every(c => domValues.some(v => v.includes(c)));
+            return {
+                ok: allRendered,
+                method: allRendered ? 'selectize-api' : 'selectize-api-no-dom',
+                domValues: domValues
+            };
         } catch(e) {
             return {ok: false, method: 'selectize-api-error', error: String(e)};
         }
@@ -545,61 +567,138 @@ def fill_udk(driver, udk_list, log_cb):
 
     if isinstance(res, dict) and res.get("ok"):
         for code in udk_list:
-            log_cb(f"  • УДК {code} — добавлен через Selectize API")
+            log_cb(f"  • УДК {code} — добавлен через Selectize API (DOM подтверждён)")
         return res
 
-    log_cb(f"  • Selectize API недоступен ({res.get('method') if isinstance(res, dict) else res}), пробую UI-ввод…")
+    # Если API не отрисовал теги в DOM — очищаем возможные скрытые значения и идём через UI-автодополнение
+    if isinstance(res, dict) and res.get("method") == "selectize-api-no-dom":
+        log_cb("  • Selectize API не отрисовал теги в DOM, перехожу к вводу через автодополнение…")
+        driver.execute_script(r"""
+        (function(taId) {
+            const ta = document.getElementById(taId);
+            if (!ta) return;
+            try { if (ta.selectize && ta.selectize.clear) ta.selectize.clear(true); } catch(e) {}
+            ta.value = '';
+        })(arguments[0])
+        """, "edit-udk")
+    else:
+        log_cb(f"  • Selectize API недоступен ({res.get('method') if isinstance(res, dict) else res}), пробую UI-ввод…")
 
+    # 2. Ввод через UI + выбор из подсказок
     for code in udk_list:
-        try:
+        if any(code in v for v in get_udk_dom_items(driver)):
+            log_cb(f"  • УДК {code} — уже выбран")
+            continue
+
+        chosen = False
+        # Пробуем полный код, при отсутствии результата — более короткий префикс
+        queries = [code]
+        if "." in code:
+            queries.append(code.split(".")[0])
+        if len(code) > 3 and code[:3] not in queries:
+            queries.append(code[:3])
+
+        for q in queries:
             try:
-                el = driver.find_element(By.ID, "edit-udk-selectized")
-            except Exception:
-                el = find_visible_field(driver, "element-edit-udk")
-            if el is None:
-                break
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
-            time.sleep(0.2)
-            el.click()
-            try:
-                el.clear()
-            except Exception:
+                try:
+                    el = driver.find_element(By.ID, "edit-udk-selectized")
+                except Exception:
+                    el = find_visible_field(driver, "element-edit-udk")
+                if el is None:
+                    break
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+                time.sleep(0.2)
+                el.click()
+                time.sleep(0.15)
                 el.send_keys(Keys.CONTROL, "a")
                 el.send_keys(Keys.DELETE)
-            el.send_keys(code)
-            time.sleep(1.5)
-            if try_select_suggestion(driver, code):
-                log_cb(f"  • УДК {code} — выбран из подсказок")
-            else:
-                log_cb(f"  • УДК {code} — подсказка не найдена")
-            time.sleep(0.3)
-        except Exception as e:
-            log_cb(f"  • УДК {code}: {e}")
+                time.sleep(0.1)
+                for ch in q:
+                    el.send_keys(ch)
+                    time.sleep(0.08)
+            except StaleElementReferenceException:
+                time.sleep(0.3)
+                continue
+            except Exception:
+                continue
 
-    # Последний fallback: визуальные теги + textarea
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                try:
+                    opts = driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "#element-edit-udk .selectize-dropdown-content .option, "
+                        ".selectize-dropdown .option"
+                    )
+                except Exception:
+                    opts = []
+                for opt in opts:
+                    try:
+                        if not opt.is_displayed():
+                            continue
+                        text = (opt.text or "").strip()
+                        if code in text:
+                            driver.execute_script("""
+                                const el = arguments[0];
+                                el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window}));
+                                el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: window}));
+                                el.click();
+                            """, opt)
+                            time.sleep(0.4)
+                            if any(code in v for v in get_udk_dom_items(driver)):
+                                chosen = True
+                                break
+                    except StaleElementReferenceException:
+                        continue
+                    except Exception:
+                        continue
+                if chosen:
+                    break
+                time.sleep(0.2)
+            if chosen:
+                break
+
+        if chosen:
+            log_cb(f"  • УДК {code} — выбран из подсказок")
+        else:
+            log_cb(f"  • УДК {code} — не удалось выбрать из подсказок")
+
+    # 3. Проверка результата в DOM
+    dom_items = get_udk_dom_items(driver)
+    if all(any(c in v for v in dom_items) for c in udk_list):
+        log_cb(f"✅ Рубрики УДК отображаются в форме: {', '.join(dom_items)}")
+        return {"ok": True, "method": "ui-autocomplete"}
+
+    # 4. Последний fallback: принудительно вставляем .item в DOM и пишем в textarea
+    log_cb("  • Принудительно вставляю теги УДК в DOM и textarea…")
     driver.execute_script(r"""
     (function(taId, codes) {
         const ta = document.getElementById(taId);
         if (!ta) return;
-        const wrap = ta.closest('.form-item') ? ta.closest('.form-item').querySelector('.selectize-input') : null;
+        const group = ta.closest('.form-item') || ta.parentElement;
+        const wrap = group ? group.querySelector('.selectize-input') : null;
         if (wrap) {
             wrap.querySelectorAll('.item').forEach(n => n.remove());
             codes.forEach(c => {
                 const item = document.createElement('div');
                 item.className = 'item';
                 item.setAttribute('data-value', c);
-                item.textContent = c;
+                item.innerHTML = c + '<a href="javascript:void(0)" class="remove" tabindex="-1" title="Убрать">×</a>';
                 wrap.insertBefore(item, wrap.firstChild);
             });
+            wrap.classList.add('items');
         }
         ta.value = codes.join(', ');
         ta.dispatchEvent(new Event('input', {bubbles: true}));
         ta.dispatchEvent(new Event('change', {bubbles: true}));
+        ta.dispatchEvent(new Event('blur', {bubbles: true}));
         if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
     })(arguments[0], arguments[1])
     """, "edit-udk", udk_list)
 
-    return {"ok": True, "method": "ui-or-dom-fallback"}
+    dom_items = get_udk_dom_items(driver)
+    log_cb(f"  • После fallback в DOM: {', '.join(dom_items) or 'пусто'}")
+    return {"ok": True, "method": "dom-fallback"}
 
 
 # ============================================================
@@ -792,9 +891,12 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         try:
             udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
             if udk_list:
-                fill_udk(driver, udk_list, log_cb)
-                filled += 1
-                log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
+                res_udk = fill_udk(driver, udk_list, log_cb)
+                if isinstance(res_udk, dict) and res_udk.get("ok"):
+                    filled += 1
+                    log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
+                else:
+                    log_cb(f"⚠ Рубрики УДК не подтверждены: {res_udk}")
             else:
                 log_cb("⚠ УДК не извлечён из PDF")
         except Exception as e:
@@ -919,128 +1021,4 @@ class App(tk.Tk):
 
         en_var = tk.BooleanVar(value=self.llm_settings.get("llm_enabled", False))
         tk.Checkbutton(win, text="Использовать LLM для извлечения", variable=en_var).grid(
-            row=3, column=1, sticky="w", padx=8, pady=6
-        )
-        cache_var = tk.BooleanVar(value=self.llm_settings.get("llm_use_cache", True))
-        tk.Checkbutton(win, text="Кэшировать результат (<pdf>.llm.json)", variable=cache_var).grid(
-            row=4, column=1, sticky="w", padx=8
-        )
-
-        hint = (
-            "GigaChat AI Studio (экономная):\n"
-            "  Base URL: https://api.aistudio.giga.chat/v1\n"
-            "  Модель:   GigaChat-4-37B-A4B\n\n"
-            "OpenAI: https://api.openai.com/v1, модель gpt-4o-mini\n"
-            "Ollama: http://localhost:11434/v1, модель qwen2.5:7b"
-        )
-        tk.Label(win, text=hint, justify="left", fg="#555").grid(
-            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=8
-        )
-
-        def save_and_close():
-            self.llm_settings = {
-                "llm_enabled": en_var.get(),
-                "llm_model": model_var.get().strip(),
-                "llm_base_url": url_var.get().strip(),
-                "llm_api_key": key_var.get().strip(),
-                "llm_use_cache": cache_var.get(),
-            }
-            save_llm_settings(self.llm_settings)
-            self._update_llm_label()
-            win.destroy()
-
-        tk.Button(win, text="Сохранить", command=save_and_close, bg="#2e7d32", fg="white").grid(
-            row=6, column=1, sticky="e", padx=8, pady=8
-        )
-
-    def pick_pdf(self):
-        p = filedialog.askopenfilename(
-            title="Выберите PDF статьи",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
-        )
-        if p:
-            self.pdf_var.set(p)
-
-    def log_write(self, msg: str):
-        self.after(0, self._log_write_ui, msg)
-
-    def _log_write_ui(self, msg: str):
-        self.log.config(state="normal")
-        self.log.insert("end", msg + "\n")
-        self.log.see("end")
-        self.log.config(state="disabled")
-
-    def run(self):
-        pdf = self.pdf_var.get().strip()
-        url = self.url_var.get().strip()
-        if not pdf or not Path(pdf).exists():
-            messagebox.showerror("Ошибка", "Выберите PDF-файл")
-            return
-        if not url:
-            messagebox.showerror("Ошибка", "Укажите URL формы")
-            return
-        save_settings({"form_url": url})
-        self.btn.config(state="disabled")
-        threading.Thread(target=self._worker, args=(pdf, url), daemon=True).start()
-
-    def _worker(self, pdf: str, url: str):
-        try:
-            data = self._extract_data(pdf)
-            if data is None:
-                self.after(0, lambda: self.btn.config(state="normal"))
-                return
-            self.log_write("=== Извлечённые поля ===")
-            for k, v in data.items():
-                v_str = ", ".join(v) if isinstance(v, list) else str(v)
-                preview = v_str[:200] + ("…" if len(v_str) > 200 else "")
-                self.log_write(f"{k}: {preview}")
-            self.log_write("")
-            self.log_write("=== Заполнение формы ===")
-            fill_site(
-                url,
-                data,
-                self.log_write,
-                lambda: self.after(0, lambda: self.btn.config(state="normal")),
-            )
-        except Exception as e:
-            self.log_write(f"❌ Ошибка: {e}")
-            self.after(0, lambda: self.btn.config(state="normal"))
-
-    def _extract_data(self, pdf: str):
-        if self.llm_settings.get("llm_enabled"):
-            try:
-                api_key = self.llm_settings.get("llm_api_key") or ""
-                model = self.llm_settings.get("llm_model") or "GigaChat-4-37B-A4B"
-                base_url = self.llm_settings.get("llm_base_url") or None
-                if not api_key and base_url and "localhost" not in base_url:
-                    self.log_write("⚠ LLM включена, но не задан API-ключ — перехожу на regex")
-                else:
-                    self.log_write("🤖 Извлекаю данные через LLM…")
-                    llm_raw, err = llm_extract.extract_llm_cached(
-                        pdf_path=pdf,
-                        model=model,
-                        base_url=base_url,
-                        api_key=api_key,
-                        max_pages=6,
-                        use_cache=self.llm_settings.get("llm_use_cache", True),
-                    )
-                    if llm_raw:
-                        data = llm_extract.to_legacy_fields(llm_raw)
-                        data["_source"] = "LLM"
-                        self.log_write("✅ LLM вернула данные")
-                        return data
-                    self.log_write(f"⚠ LLM не сработала: {err}")
-            except Exception as e:
-                self.log_write(f"⚠ Ошибка LLM: {e}")
-        try:
-            data = parse_pdf(pdf)
-            data["_source"] = "regex"
-            self.log_write("ℹ Использован regex-парсер")
-            return data
-        except Exception as e:
-            messagebox.showerror("Ошибка PDF", str(e))
-            return None
-
-
-if __name__ == "__main__":
-    App().mainloop()
+            row=3, column=1, sticky="w", pad
