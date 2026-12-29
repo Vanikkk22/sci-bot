@@ -94,9 +94,12 @@ def _clean(s: str) -> str:
 
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
-        text = "\n".join((p.extract_text() or "") for p in pdf.pages[:2])
+        pages = pdf.pages
+        first_text = "\n".join((pages[i].extract_text() or "") for i in range(min(2, len(pages))))
+        last_text = "\n".join((pages[i].extract_text() or "") for i in range(max(0, len(pages) - 3), len(pages)))
+        full_text = "\n".join((p.extract_text() or "") for p in pages)
 
-    text = re.sub(r"-\s*\n\s*", "", text)
+    text = re.sub(r"-\s*\n\s*", "", first_text)
     data = {}
 
     m = re.search(r"УДК\s*([0-9][0-9\.\+]*)", text)
@@ -163,6 +166,35 @@ def parse_pdf(pdf_path: str) -> dict:
         kw_raw = _clean(m.group(1))
         keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_raw) if w.strip()]
     data["keywords"] = keywords
+
+    # Список литературы из последних страниц
+    lit_text = ""
+    m = re.search(
+        r"(?:Список литературы|Литература|References)\s*\n(.+)",
+        last_text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            r"(?:Список литературы|Литература|References)\s*\n(.+)",
+            full_text,
+            re.DOTALL | re.IGNORECASE,
+        )
+    if m:
+        lit_text = m.group(1)
+        lit_text = re.split(r"\s+(?:©|Статья доступна|CC BY)", lit_text, maxsplit=1)[0]
+        lit_text = lit_text.strip()
+    data["lit"] = lit_text
+
+    # Текстовый фрагмент: текст со 2-й страницы без служебных блоков
+    snippet = ""
+    if len(pages) >= 2:
+        p2 = pages[1].extract_text() or ""
+        p2 = re.sub(r"-\s*\n\s*", "", p2)
+        snippet = p2.strip()[:1500]
+    if not snippet:
+        snippet = text[:1500]
+    data["content"] = snippet
 
     data["language"] = "русский" if "Аннотация" in text else "английский"
     if not data.get("year"):
@@ -294,7 +326,14 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
             let ok = false;
             try {
                 document.execCommand('delete', false, null);
-                ok = document.execCommand('insertText', false, val);
+                if (val.indexOf('\n') !== -1) {
+                    const safe = val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    const html = safe.split(/\n+/).map(p => '<p>' + p + '</p>').join('');
+                    ok = document.execCommand('insertHTML', false, html);
+                }
+                if (!ok) {
+                    ok = document.execCommand('insertText', false, val);
+                }
             } catch(e) {}
 
             if (!ok || !ce.innerText || ce.innerText.trim().length < 5) {
@@ -363,7 +402,11 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
             time.sleep(0.2)
             ww_el.send_keys(Keys.CONTROL, "a")
             ww_el.send_keys(Keys.DELETE)
-            ww_el.send_keys(value)
+            lines = value.splitlines()
+            for i, line in enumerate(lines):
+                ww_el.send_keys(line)
+                if i < len(lines) - 1:
+                    ww_el.send_keys(Keys.ENTER)
             time.sleep(0.4)
             js_set_value(driver, f"#{textarea_id}", value)
             method = "toastui-ww-selenium"
@@ -734,8 +777,9 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
             log_cb("⚠ Не нашёл форму #form-article-edit, продолжаю…")
 
         filled = 0
-        total = 10
+        total = 12
 
+        # Год
         try:
             if data.get("year"):
                 set_input_selenium(driver, "edit-publish-year", data["year"])
@@ -746,6 +790,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
+        # Аннотация
         try:
             abs_val = (data.get("abstract") or "").strip()
             if abs_val:
@@ -753,10 +798,11 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                 filled += 1
                 log_cb(f"✅ Аннотация заполнена ({method})")
             else:
-                log_cb("⚠ Аннотация пустая в PDF")
+                log_cb("⚠ Аннотация пустая")
         except Exception as e:
             log_cb(f"⚠ Аннотация: {e}")
 
+        # Название
         try:
             title_val = (data.get("title") or "").strip()
             if title_val:
@@ -765,10 +811,11 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                 filled += 1
                 log_cb(f"✅ Название: {title_val[:80]}…")
             else:
-                log_cb("⚠ Название пустое в PDF")
+                log_cb("⚠ Название пустое")
         except Exception as e:
             log_cb(f"⚠ Название: {e}")
 
+        # Соавтор
         coauthor = data.get("author_full") or data.get("author_short") or ""
         if coauthor:
             try:
@@ -800,6 +847,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         else:
             log_cb("⚠ Соавтор не извлечён")
 
+        # Журнал
         journal = data.get("journal", "")
         if journal:
             journal_done = False
@@ -837,6 +885,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
             else:
                 filled += 1
 
+        # Рубрика SCI
         try:
             sel_el = driver.find_element(By.ID, "edit-sci")
             Select(sel_el).select_by_value(data.get("sci_value", "35"))
@@ -845,6 +894,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Рубрика SCI: {e}")
 
+        # Ключевые фразы
         try:
             keywords = data.get("keywords", [])
             if keywords:
@@ -868,6 +918,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Ключевые фразы: {e}")
 
+        # Рубрики УДК
         try:
             udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
             if udk_list:
@@ -882,6 +933,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ УДК: {e}")
 
+        # Префикс DOI
         try:
             if data.get("doi_prefix"):
                 set_input_selenium(driver, "edit-uri", data["doi_prefix"])
@@ -890,6 +942,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Префикс DOI: {e}")
 
+        # Библиогр. запись
         try:
             if data.get("biblio"):
                 ok = js_set_value(driver, "#edit-biblio", data["biblio"])
@@ -900,6 +953,30 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
                     log_cb("⚠ Поле «Библиогр. запись» не найдено")
         except Exception as e:
             log_cb(f"⚠ Библиогр. запись: {e}")
+
+        # Список литературы
+        try:
+            lit_val = (data.get("lit") or "").strip()
+            if lit_val:
+                method = fill_toastui(driver, "edit-lit", lit_val)
+                filled += 1
+                log_cb(f"✅ Список литературы заполнен ({method})")
+            else:
+                log_cb("⚠ Список литературы пустой")
+        except Exception as e:
+            log_cb(f"⚠ Список литературы: {e}")
+
+        # Текстовый фрагмент статьи
+        try:
+            content_val = (data.get("content") or "").strip()
+            if content_val:
+                method = fill_toastui(driver, "edit-content", content_val)
+                filled += 1
+                log_cb(f"✅ Текстовый фрагмент заполнен ({method})")
+            else:
+                log_cb("⚠ Текстовый фрагмент пустой")
+        except Exception as e:
+            log_cb(f"⚠ Текстовый фрагмент: {e}")
 
         log_cb("")
         log_cb(f"Итого заполнено: {filled} / {total}")
@@ -1101,7 +1178,7 @@ class App(tk.Tk):
                         model=model,
                         base_url=base_url,
                         api_key=api_key,
-                        max_pages=6,
+                        max_pages=20,
                         use_cache=self.llm_settings.get("llm_use_cache", True),
                     )
                     if llm_raw:
