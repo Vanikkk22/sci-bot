@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Извлечение метаданных научной статьи через LLM (OpenAI-совместимый API)."""
+"""Извлечение метаданных научной статьи: LLM только для шапки, остальное локально."""
 
 import json
 import os
@@ -16,39 +16,32 @@ except ImportError:
     OpenAI = None
 
 
-SYSTEM_PROMPT = """Ты — эксперт по научным публикациям. Из текста статьи извлеки метаданные и верни строго JSON.
+SYSTEM_PROMPT = """Ты — эксперт по научным публикациям. Из текста шапки статьи извлеки метаданные и верни строго JSON.
 
 Поля:
 - language: "русский" или "английский"
 - type: одно из "article", "abstract", "coursework", "diploma", "monograph"
 - year: год публикации (4 цифры)
 - title: название статьи БЕЗ имени автора
-- abstract: ПОЛНАЯ аннотация одной строкой (из блока «Аннотация» или «Abstract»)
+- abstract: ПОЛНАЯ аннотация одной строкой
 - authors: список ФИО авторов полностью (["Фамилия Имя Отчество", ...])
 - coauthors: список соавторов (все, кроме первого)
 - journal: название журнала
 - issue: номер выпуска
 - pages: страницы (например "275-287")
 - doi: полный DOI
-- doi_prefix: префикс DOI (первые две части через /, например "10.26425/1816-4277")
+- doi_prefix: префикс DOI (первые две части через /)
 - udc: список кодов УДК (["316.6", "159.9"])
 - bbk: список кодов ББК
 - grnti: список кодов ГРНТИ
-- sci: числовой код рубрики SCI каталога (строка, например "35")
-- sci_name: название рубрики SCI (Психология, Социология, ...)
-- keywords: список ключевых слов/фраз (каждая фраза отдельно)
+- sci: числовой код рубрики SCI (например "35")
+- sci_name: название рубрики SCI (Психология, ...)
+- keywords: список ключевых слов/фраз
 - biblio: библиографическая запись (ГОСТ)
 - elibraryid: eLIBRARY ID (если есть)
-- references: ПОЛНЫЙ список литературы из раздела «Список литературы» / «Литература» / «Библиография» / «References». Сохрани нумерацию и структуру, каждую ссылку с новой строки (\\n). Если списка нет — пустая строка.
-- content: текстовый фрагмент статьи (1–2 абзаца из основного текста, например из «Введения» или начала статьи, БЕЗ аннотации и БЕЗ списка литературы), длиной примерно 800–1500 символов.
 
-Правила:
-- Не придумывай данные, которых нет в тексте.
-- Если поле не найдено — оставь пустую строку или пустой список.
-- Аннотацию бери из блока «Аннотация»/«Abstract» (не путай с ключевыми словами).
-- Ключевые слова бери из блока «Ключевые слова»/«Keywords» и разделяй по запятой.
-- Коды УДК разделяй: «316.6+159.9» → ["316.6", "159.9"].
-- Верни ТОЛЬКО JSON, без markdown-обёрток и пояснений.
+Не придумывай данных, которых нет в тексте. Если поле не найдено — пустая строка или пустой список.
+Верни ТОЛЬКО JSON.
 """
 
 
@@ -71,65 +64,118 @@ SCI_MAP = {
 }
 
 SCI_STEMS = {
-    "психолог": ("35", "психология"),
-    "социолог": ("38", "социология"),
-    "эконом": ("36", "экономика"),
-    "образован": ("37", "образование"),
-    "политолог": ("39", "политология"),
-    "прав": ("40", "право"),
-    "истор": ("43", "история"),
-    "литератур": ("44", "литература"),
-    "искусств": ("45", "искусство"),
-    "языкозн": ("46", "языкознание"),
-    "филолог": ("47", "филология"),
-    "философ": ("8", "философия"),
-    "математ": ("11", "математика"),
-    "физик": ("12", "физика"),
-    "хими": ("13", "химия"),
-    "биолог": ("15", "биология"),
-    "наук": ("14", "науки о земле"),
-    "астроном": ("49", "астрономия"),
-    "строитель": ("16", "строительство"),
-    "электротех": ("17", "электротехника"),
-    "электрон": ("18", "электроника"),
-    "машиностро": ("19", "машиностроение"),
-    "материаловед": ("21", "материаловедение"),
-    "медицин": ("26", "фундаментальная медицина"),
-    "биотехнолог": ("23", "биотехнология"),
-    "нанотехнолог": ("25", "нанотехнология"),
-    "здравоохран": ("28", "здравоохранение"),
-    "растениевод": ("29", "растениеводство"),
-    "животновод": ("30", "животноводство"),
-    "ветеринар": ("31", "ветеринария"),
-    "лесовод": ("32", "лесоводство"),
-    "почвовед": ("33", "почвоведение"),
-    "рыбовод": ("34", "рыбоводство"),
-    "военн": ("41", "военная наука"),
-    "коммуникац": ("42", "коммуникации"),
-    "теолог": ("48", "теология"),
+    "психолог": ("35", "психология"), "социолог": ("38", "социология"),
+    "эконом": ("36", "экономика"), "образован": ("37", "образование"),
+    "политолог": ("39", "политология"), "прав": ("40", "право"),
+    "истор": ("43", "история"), "литератур": ("44", "литература"),
+    "искусств": ("45", "искусство"), "языкозн": ("46", "языкознание"),
+    "филолог": ("47", "филология"), "философ": ("8", "философия"),
+    "математ": ("11", "математика"), "физик": ("12", "физика"),
+    "хими": ("13", "химия"), "биолог": ("15", "биология"),
+    "наук": ("14", "науки о земле"), "астроном": ("49", "астрономия"),
+    "строитель": ("16", "строительство"), "электротех": ("17", "электротехника"),
+    "электрон": ("18", "электроника"), "машиностро": ("19", "машиностроение"),
+    "материаловед": ("21", "материаловедение"), "медицин": ("26", "фундаментальная медицина"),
+    "биотехнолог": ("23", "биотехнология"), "нанотехнолог": ("25", "нанотехнология"),
+    "здравоохран": ("28", "здравоохранение"), "растениевод": ("29", "растениеводство"),
+    "животновод": ("30", "животноводство"), "ветеринар": ("31", "ветеринария"),
+    "лесовод": ("32", "лесоводство"), "почвовед": ("33", "почвоведение"),
+    "рыбовод": ("34", "рыбоводство"), "военн": ("41", "военная наука"),
+    "коммуникац": ("42", "коммуникации"), "теолог": ("48", "теология"),
     "информатик": ("10", "информатика"),
 }
 
 
-def extract_text_for_llm(pdf_path: str, max_pages: int = 20) -> str:
-    """Берёт текст из начала и конца статьи, чтобы захватить и аннотацию, и список литературы."""
+def _clean(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def extract_text_for_llm(pdf_path: str, max_pages: int = 2) -> str:
+    """Для LLM берём только первые 2 страницы (шапка статьи) — экономит токены."""
+    with pdfplumber.open(pdf_path) as pdf:
+        n = min(len(pdf.pages), max_pages)
+        text = "\n\n".join((pdf.pages[i].extract_text() or "") for i in range(n))
+    return text[:12000]
+
+
+def extract_local_tail_fields(pdf_path: str) -> Tuple[str, str]:
+    """
+    Локально (без LLM) извлекает:
+    - lit: список литературы из конца статьи
+    - content: текстовый фрагмент (первые абзацы основного текста со 2-й страницы)
+    """
     with pdfplumber.open(pdf_path) as pdf:
         n = len(pdf.pages)
         if n == 0:
-            return ""
-        # Если страниц немного — берём все, иначе начало и конец
-        if n <= max_pages:
-            full = "\n\n".join((p.extract_text() or "") for p in pdf.pages)
-        else:
-            head_n = max_pages // 2
-            tail_n = max_pages - head_n
-            head = "\n\n".join((pdf.pages[i].extract_text() or "") for i in range(head_n))
-            tail = "\n\n".join((pdf.pages[n - tail_n + i].extract_text() or "") for i in range(tail_n))
-            full = head + "\n\n[...СЕРЕДИНА СТАТЬИ ПРОПУЩЕНА...]\n\n" + tail
+            return "", ""
 
-    if len(full) > 35000:
-        full = full[:20000] + "\n\n[...СЕРЕДИНА ПРОПУЩЕНА...]\n\n" + full[-14000:]
-    return full
+        # Последние 3 страницы для списка литературы
+        tail_pages = []
+        for i in range(max(0, n - 3), n):
+            tail_pages.append(pdf.pages[i].extract_text() or "")
+        tail_text = "\n".join(tail_pages)
+        tail_text = re.sub(r"-\s*\n\s*", "", tail_text)
+
+        # Список литературы
+        lit = ""
+        m = re.search(
+            r"(?:Список\s+литературы|Литература|References|Библиографический\s+список)\s*\n(.+)",
+            tail_text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            lit_raw = m.group(1)
+            lit_raw = re.split(
+                r"\n\s*(?:©|Статья доступна|CC\s*BY|Creative\s*Commons)",
+                lit_raw,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            # Убираем колонтитулы и номера страниц
+            lines = []
+            for line in lit_raw.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if re.fullmatch(r"\d{2,3}", s):
+                    continue
+                if re.search(r"Вестник\s+университета|^\d{4}$", s, re.IGNORECASE):
+                    continue
+                lines.append(s)
+            lit = "\n".join(lines).strip()
+
+        # Текстовый фрагмент: берём 2-ю страницу (или 3-ю), убираем колонтитулы
+        content = ""
+        for page_idx in (1, 2, 0):
+            if page_idx >= n:
+                continue
+            t = pdf.pages[page_idx].extract_text() or ""
+            t = re.sub(r"-\s*\n\s*", "", t)
+            lines = []
+            for line in t.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if re.fullmatch(r"\d{2,3}", s):
+                    continue
+                if re.search(r"Вестник\s+университета", s, re.IGNORECASE):
+                    continue
+                lines.append(s)
+            joined = _clean(" ".join(lines))
+            # Ищем начало введения/основного текста
+            m2 = re.search(
+                r"(?:ВВЕДЕНИЕ|INTRODUCTION|Актуальность\s+темы)(.+)$",
+                joined,
+                re.IGNORECASE,
+            )
+            if m2:
+                content = (m2.group(0))[:1500].strip()
+            else:
+                content = joined[:1500].strip()
+            if len(content) > 200:
+                break
+
+    return lit, content
 
 
 def _get_client(base_url: Optional[str], api_key: Optional[str]):
@@ -181,7 +227,7 @@ def extract_with_llm(
     model: str = "GigaChat-4-37B-A4B",
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    max_pages: int = 20,
+    max_pages: int = 2,
 ) -> Tuple[Optional[dict], Optional[str]]:
     text = extract_text_for_llm(pdf_path, max_pages)
     if len(text.strip()) < 100:
@@ -190,12 +236,11 @@ def extract_with_llm(
     client = _get_client(base_url, api_key)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Текст статьи:\n\n{text}\n\nВерни JSON по схеме."},
+        {"role": "user", "content": f"Текст шапки статьи:\n\n{text}\n\nВерни JSON."},
     ]
 
     resp = None
     last_err = None
-
     try:
         resp = client.chat.completions.create(
             model=model,
@@ -230,7 +275,13 @@ def extract_with_llm(
     except Exception as e:
         return None, f"LLM вернула не JSON: {e}\n---\n{content[:400]}"
 
-    return normalize_llm_data(raw), None
+    data = normalize_llm_data(raw)
+
+    # Локально добавляем список литературы и текстовый фрагмент (0 токенов)
+    lit, content_snippet = extract_local_tail_fields(pdf_path)
+    data["lit"] = lit
+    data["content"] = content_snippet
+    return data, None
 
 
 def _split_codes(v) -> list:
@@ -320,14 +371,12 @@ def normalize_llm_data(raw: dict) -> dict:
             + " "
             + " ".join(out.get("udc") or [])
         ).lower()
-
         if not sci_name:
             for stem, (code, name) in SCI_STEMS.items():
                 if stem in haystack:
                     sci = code
                     sci_name = name
                     break
-
         if not sci and sci_name:
             for k, v in SCI_MAP.items():
                 if k in sci_name:
@@ -344,26 +393,8 @@ def normalize_llm_data(raw: dict) -> dict:
 
     out["biblio"] = str(raw.get("biblio") or "").strip()
     out["elibraryid"] = str(raw.get("elibraryid") or "").strip()
-
-    # Новые поля: список литературы и текстовый фрагмент
-    lit = (
-        raw.get("references")
-        or raw.get("lit")
-        or raw.get("bibliography")
-        or ""
-    )
-    if isinstance(lit, list):
-        lit = "\n".join(str(x).strip() for x in lit if str(x).strip())
-    out["lit"] = str(lit).strip()
-
-    content_snip = (
-        raw.get("content")
-        or raw.get("text_snippet")
-        or raw.get("fragment")
-        or ""
-    )
-    out["content"] = re.sub(r"\s+\n", "\n", str(content_snip)).strip()
-
+    out["lit"] = str(raw.get("lit") or "").strip()
+    out["content"] = str(raw.get("content") or "").strip()
     return out
 
 
@@ -372,16 +403,22 @@ def extract_llm_cached(
     model: str,
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    max_pages: int = 20,
+    max_pages: int = 2,
     use_cache: bool = True,
 ) -> Tuple[Optional[dict], Optional[str]]:
     cache = Path(pdf_path).with_suffix(".llm.json")
     if use_cache and cache.exists():
         try:
             raw = json.loads(cache.read_text(encoding="utf-8"))
-            # Если в старом кэше нет новых полей lit/content — перезапрашиваем LLM
-            if "lit" in raw and "content" in raw:
-                return normalize_llm_data(raw), None
+            data = normalize_llm_data(raw)
+            # Если в кэше нет локальных полей — пробуем добрать локально без LLM
+            if not data.get("lit") or not data.get("content"):
+                lit, content_snip = extract_local_tail_fields(pdf_path)
+                if not data.get("lit"):
+                    data["lit"] = lit
+                if not data.get("content"):
+                    data["content"] = content_snip
+            return data, None
         except Exception:
             pass
     data, err = extract_with_llm(pdf_path, model, base_url, api_key, max_pages)
