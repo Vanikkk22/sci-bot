@@ -95,8 +95,13 @@ def _clean(s: str) -> str:
 def parse_pdf(pdf_path: str) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
         pages = pdf.pages
-        first_text = "\n".join((pages[i].extract_text() or "") for i in range(min(2, len(pages))))
-        last_text = "\n".join((pages[i].extract_text() or "") for i in range(max(0, len(pages) - 3), len(pages)))
+        first_text = "\n".join(
+            (pages[i].extract_text() or "") for i in range(min(2, len(pages)))
+        )
+        last_text = "\n".join(
+            (pages[i].extract_text() or "")
+            for i in range(max(0, len(pages) - 3), len(pages))
+        )
         full_text = "\n".join((p.extract_text() or "") for p in pages)
 
     text = re.sub(r"-\s*\n\s*", "", first_text)
@@ -120,7 +125,8 @@ def parse_pdf(pdf_path: str) -> dict:
 
     m = re.search(
         r"Для цитирования:\s*(.+?)\s*//\s*(.+?)\.\s*(\d{4})\.\s*№\s*(\d+)\.\s*С\.\s*([0-9\-–]+)",
-        text, re.DOTALL,
+        text,
+        re.DOTALL,
     )
     if m:
         authors_title = _clean(m.group(1))
@@ -151,7 +157,8 @@ def parse_pdf(pdf_path: str) -> dict:
     abstract = ""
     m = re.search(
         r"Аннотация\s*\n(.+?)(?:\n\s*Ключевые слова|\n\s*Keywords|\Z)",
-        text, re.DOTALL | re.IGNORECASE,
+        text,
+        re.DOTALL | re.IGNORECASE,
     )
     if m:
         abstract = _clean(m.group(1))
@@ -160,14 +167,14 @@ def parse_pdf(pdf_path: str) -> dict:
     keywords = []
     m = re.search(
         r"Ключевые слова\s*\n(.+?)(?:\n\s*Для цитирования|\n\s*©|\Z)",
-        text, re.DOTALL | re.IGNORECASE,
+        text,
+        re.DOTALL | re.IGNORECASE,
     )
     if m:
         kw_raw = _clean(m.group(1))
         keywords = [w.strip() for w in re.split(r"\s*,\s*", kw_raw) if w.strip()]
     data["keywords"] = keywords
 
-    # Список литературы из последних страниц
     lit_text = ""
     m = re.search(
         r"(?:Список литературы|Литература|References)\s*\n(.+)",
@@ -186,7 +193,6 @@ def parse_pdf(pdf_path: str) -> dict:
         lit_text = lit_text.strip()
     data["lit"] = lit_text
 
-    # Текстовый фрагмент: текст со 2-й страницы без служебных блоков
     snippet = ""
     if len(pages) >= 2:
         p2 = pages[1].extract_text() or ""
@@ -1059,7 +1065,7 @@ class App(tk.Tk):
     def open_llm_settings(self):
         win = tk.Toplevel(self)
         win.title("Настройки ИИ")
-        win.geometry("580x340")
+        win.geometry("620x360")
         win.transient(self)
 
         tk.Label(win, text="Base URL:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
@@ -1072,7 +1078,36 @@ class App(tk.Tk):
 
         tk.Label(win, text="API-ключ:").grid(row=2, column=0, sticky="w", padx=8, pady=6)
         key_var = tk.StringVar(value=self.llm_settings.get("llm_api_key", ""))
-        tk.Entry(win, textvariable=key_var, width=55, show="*").grid(row=2, column=1, padx=8)
+
+        key_frame = tk.Frame(win)
+        key_frame.grid(row=2, column=1, padx=8, sticky="w")
+
+        key_entry = tk.Entry(key_frame, textvariable=key_var, width=42, show="*")
+        key_entry.pack(side="left")
+
+        def toggle_key_visibility():
+            if key_entry.cget("show") == "*":
+                key_entry.config(show="")
+                btn_show.config(text="Скрыть")
+            else:
+                key_entry.config(show="*")
+                btn_show.config(text="Показать")
+
+        def copy_key():
+            val = key_var.get().strip()
+            if val:
+                self.clipboard_clear()
+                self.clipboard_append(val)
+                self.update()
+                win.after(0, lambda: messagebox.showinfo(
+                    "Скопировано", "API-ключ скопирован в буфер обмена.", parent=win
+                ))
+
+        btn_show = tk.Button(key_frame, text="Показать", width=9, command=toggle_key_visibility)
+        btn_show.pack(side="left", padx=(4, 0))
+
+        btn_copy = tk.Button(key_frame, text="Копировать", width=10, command=copy_key)
+        btn_copy.pack(side="left", padx=(4, 0))
 
         en_var = tk.BooleanVar(value=self.llm_settings.get("llm_enabled", False))
         tk.Checkbutton(win, text="Использовать LLM для извлечения", variable=en_var).grid(
@@ -1178,7 +1213,7 @@ class App(tk.Tk):
                         model=model,
                         base_url=base_url,
                         api_key=api_key,
-                        max_pages=20,
+                        max_pages=2,
                         use_cache=self.llm_settings.get("llm_use_cache", True),
                     )
                     if llm_raw:
