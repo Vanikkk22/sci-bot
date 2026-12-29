@@ -192,13 +192,7 @@ def js_set_value(driver, selector: str, value: str) -> bool:
 def fill_toastui(driver, textarea_id: str, value: str) -> str:
     """
     Заполняет редактор Toast UI Editor (ProseMirror) на sci.ru.
-    1) Пытается через Toast UI API (setHTML / setMarkdown) или jQuery-данные.
-    2) Строго нацеливается на видимый .toastui-editor-ww-container .ProseMirror.
-    3) Если после JS текст в видимом редакторе не появился — нативно вводит через Selenium.
-    4) Синхронизирует скрытую textarea.
     """
-    method = "not-found"
-
     res = driver.execute_script(r"""
     return (function(taId, val) {
         const ta = document.getElementById(taId);
@@ -286,7 +280,7 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
             } catch(e) {}
         }
 
-        // Явно берём ww-container ProseMirror (видимый WYSIWYG), а не md-container
+        // Берём только видимый ww-container ProseMirror, а не скрытый md-container
         const wwCe = ui ? ui.querySelector('.toastui-editor-ww-container .ProseMirror[contenteditable="true"]') : null;
         const mdCe = ui ? ui.querySelector('.toastui-editor-md-container .ProseMirror[contenteditable="true"]') : null;
         const ce = wwCe || mdCe;
@@ -342,35 +336,23 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
     })(arguments[0], arguments[1])
     """, textarea_id, value)
 
-    if isinstance(res, dict):
-        method = res.get("method", "unknown")
-    else:
-        method = str(res)
+    method = res.get("method", "unknown") if isinstance(res, dict) else str(res)
 
-    # Проверяем, попал ли текст в видимый ww-container
+    # Проверка: попал ли текст в видимый ProseMirror
     check = driver.execute_script(r"""
     return (function(taId) {
         const ta = document.getElementById(taId);
         const wys = document.getElementById(taId + '-wysiwyg');
         const ww = wys ? wys.querySelector('.toastui-editor-ww-container .ProseMirror') : null;
-        const md = wys ? wys.querySelector('.toastui-editor-md-container .ProseMirror') : null;
         const wwText = ww ? (ww.innerText || '').trim() : '';
-        const mdText = md ? (md.innerText || '').trim() : '';
         return {
             wwLen: wwText.length,
-            mdLen: mdText.length,
-            taLen: ta ? (ta.value || '').trim().length : 0,
             wwVisible: ww ? !!(ww.offsetWidth || ww.offsetHeight || ww.getClientRects().length) : false
         };
     })(arguments[0])
     """, textarea_id)
 
-    need_fallback = False
-    if isinstance(check, dict):
-        if check.get("wwVisible") and check.get("wwLen", 0) < 5:
-            need_fallback = True
-        elif not check.get("wwVisible") and check.get("wwLen", 0) < 5 and check.get("mdLen", 0) < 5:
-            need_fallback = True
+    need_fallback = isinstance(check, dict) and check.get("wwVisible") and check.get("wwLen", 0) < 5
 
     if need_fallback:
         try:
@@ -472,6 +454,135 @@ def try_select_suggestion(driver, text: str) -> bool:
         return False
 
 
+def fill_udk(driver, udk_list, log_cb):
+    """
+    Заполняет поле «Рубрики УДК» (Selectize.js):
+    1. Ввод кода в #edit-udk-selectized + выбор из подсказок с ожиданием до 5 сек.
+    2. Гарантированный fallback через Selectize API (addOption/setValue/refreshItems).
+    3. Синхронизация скрытой textarea#edit-udk.
+    """
+    ta_id = "edit-udk"
+    input_id = "edit-udk-selectized"
+
+    # Очищаем поле от возможных старых значений
+    try:
+        driver.execute_script(r"""
+        const ta = document.getElementById('edit-udk');
+        if (ta && ta.selectize) {
+            try { ta.selectize.clear(true); } catch(e) {}
+        }
+        """)
+    except Exception:
+        pass
+
+    for code in udk_list:
+        try:
+            try:
+                el = driver.find_element(By.ID, input_id)
+            except Exception:
+                el = find_visible_field(driver, "element-edit-udk")
+
+            if el is None:
+                log_cb(f"  • УДК {code}: поле ввода не найдено")
+                break
+
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+            time.sleep(0.2)
+            el.click()
+            time.sleep(0.2)
+
+            # Очистить текущий запрос
+            try:
+                el.send_keys(Keys.CONTROL, "a")
+                el.send_keys(Keys.DELETE)
+            except Exception:
+                pass
+
+            # Вводим посимвольно, чтобы Selectize точно запустил автодополнение
+            for ch in code:
+                el.send_keys(ch)
+                time.sleep(0.08)
+
+            chosen = False
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                opts = driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "#element-edit-udk .selectize-dropdown-content .option, "
+                    ".selectize-dropdown .option, "
+                    "[role='option']"
+                )
+                for opt in opts:
+                    try:
+                        if not opt.is_displayed():
+                            continue
+                        text = (opt.text or "").strip()
+                        if code in text:
+                            opt.click()
+                            chosen = True
+                            break
+                    except Exception:
+                        continue
+                if chosen:
+                    break
+                time.sleep(0.25)
+
+            if chosen:
+                log_cb(f"  • УДК {code} — выбран из подсказок")
+            else:
+                log_cb(f"  • УДК {code} — подсказка не появилась, добавлю через API Selectize")
+
+            time.sleep(0.3)
+        except Exception as e:
+            log_cb(f"  • УДК {code}: {e}")
+
+    # Финальная синхронизация через Selectize API / textarea
+    res = driver.execute_script(r"""
+    return (function(taId, codes) {
+        const ta = document.getElementById(taId);
+        if (!ta) return {ok: false, reason: 'textarea-not-found'};
+
+        let cur = (ta.value || '').trim();
+        const hasAll = codes.every(c => cur.includes(c));
+
+        if (!hasAll) {
+            const sel = ta.selectize;
+            if (sel) {
+                try {
+                    codes.forEach(c => {
+                        if (!sel.options || !sel.options[c]) {
+                            if (typeof sel.addOption === 'function') {
+                                sel.addOption({value: c, text: c});
+                            }
+                        }
+                    });
+                    if (typeof sel.setValue === 'function') {
+                        sel.setValue(codes, false);
+                    } else {
+                        codes.forEach(c => {
+                            try { sel.addItem(c, false); } catch(e) {}
+                        });
+                    }
+                    if (typeof sel.refreshItems === 'function') sel.refreshItems();
+                    if (typeof sel.refreshState === 'function') sel.refreshState();
+                    if (typeof sel.updateOriginalInput === 'function') sel.updateOriginalInput();
+                } catch(e) {}
+            }
+            if (!ta.value || !codes.every(c => (ta.value || '').includes(c))) {
+                ta.value = codes.join(', ');
+            }
+            ta.dispatchEvent(new Event('input', {bubbles: true}));
+            ta.dispatchEvent(new Event('change', {bubbles: true}));
+            ta.dispatchEvent(new Event('blur', {bubbles: true}));
+            if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+        }
+        return {ok: true, value: ta.value};
+    })(arguments[0], arguments[1])
+    """, ta_id, udk_list)
+
+    return res
+
+
 # ============================================================
 # ЗАПОЛНЕНИЕ ФОРМЫ
 # ============================================================
@@ -530,7 +641,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
-        # Аннотация (Toast UI — строго ww-container ProseMirror)
+        # Аннотация (Toast UI)
         try:
             abs_val = (data.get("abstract") or "").strip()
             if abs_val:
@@ -658,37 +769,11 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Ключевые фразы: {e}")
 
-        # УДК
+        # Рубрики УДК (Selectize.js)
         try:
             udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
             if udk_list:
-                for code in udk_list:
-                    try:
-                        el = find_visible_field(driver, "element-edit-udk")
-                        if el is None:
-                            break
-                        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
-                        time.sleep(0.2)
-                        el.click()
-                        try:
-                            el.clear()
-                        except Exception:
-                            pass
-                        el.send_keys(code)
-                        time.sleep(1.2)
-                        if try_select_suggestion(driver, code):
-                            log_cb(f"  • УДК {code} — выбран из подсказок")
-                        else:
-                            el.send_keys(Keys.ENTER)
-                            log_cb(f"  • УДК {code} — введён вручную (Enter)")
-                        time.sleep(0.4)
-                    except Exception as e:
-                        log_cb(f"  • УДК {code}: {e}")
-                cur = driver.execute_script(
-                    "return document.getElementById('edit-udk') ? document.getElementById('edit-udk').value : '';"
-                )
-                if cur and not all(c in cur for c in udk_list):
-                    js_set_value(driver, "#edit-udk", ", ".join(udk_list))
+                fill_udk(driver, udk_list, log_cb)
                 filled += 1
                 log_cb(f"✅ Рубрики УДК: {', '.join(udk_list)}")
             else:
