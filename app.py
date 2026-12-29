@@ -190,9 +190,6 @@ def js_set_value(driver, selector: str, value: str) -> bool:
 
 
 def fill_toastui(driver, textarea_id: str, value: str) -> str:
-    """
-    Заполняет редактор Toast UI Editor (ProseMirror) на sci.ru.
-    """
     res = driver.execute_script(r"""
     return (function(taId, val) {
         const ta = document.getElementById(taId);
@@ -280,7 +277,6 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
             } catch(e) {}
         }
 
-        // Берём только видимый ww-container ProseMirror, а не скрытый md-container
         const wwCe = ui ? ui.querySelector('.toastui-editor-ww-container .ProseMirror[contenteditable="true"]') : null;
         const mdCe = ui ? ui.querySelector('.toastui-editor-md-container .ProseMirror[contenteditable="true"]') : null;
         const ce = wwCe || mdCe;
@@ -338,7 +334,6 @@ def fill_toastui(driver, textarea_id: str, value: str) -> str:
 
     method = res.get("method", "unknown") if isinstance(res, dict) else str(res)
 
-    # Проверка: попал ли текст в видимый ProseMirror
     check = driver.execute_script(r"""
     return (function(taId) {
         const ta = document.getElementById(taId);
@@ -430,157 +425,181 @@ def try_select_suggestion(driver, text: str) -> bool:
                     return True
         except Exception:
             continue
-    js = r"""
-    return (function(txt) {
-        const nodes = Array.from(document.querySelectorAll('div,li,span,a,button'));
-        for (const n of nodes) {
-            if (!n.offsetParent) continue;
-            const t = (n.textContent || '').trim();
-            if (!t.includes(txt) || t.length > 200) continue;
-            const cls = (n.className || '').toString().toLowerCase();
-            const role = (n.getAttribute('role') || '').toLowerCase();
-            if (cls.includes('option') || cls.includes('item') ||
-                cls.includes('suggest') || role === 'option') {
-                n.click();
-                return true;
-            }
-        }
-        return false;
-    })(arguments[0])
-    """
-    try:
-        return bool(driver.execute_script(js, text))
-    except Exception:
-        return False
+    return False
 
 
 def fill_udk(driver, udk_list, log_cb):
     """
-    Заполняет поле «Рубрики УДК» (Selectize.js):
-    1. Ввод кода в #edit-udk-selectized + выбор из подсказок с ожиданием до 5 сек.
-    2. Гарантированный fallback через Selectize API (addOption/setValue/refreshItems).
-    3. Синхронизация скрытой textarea#edit-udk.
+    Заполняет поле УДК (Selectize.js / XSelectize на sci.ru).
+    1) Ищет инстанс Selectize через jQuery-данные и через API добавляет опции и теги.
+    2) Если инстанс не найден — пробует UI-ввод и выбор из подсказок.
+    3) Последний fallback — DOM-вставка тегов .item + запись в textarea#edit-udk.
     """
-    ta_id = "edit-udk"
-    input_id = "edit-udk-selectized"
+    res = driver.execute_script(r"""
+    return (function(taId, codes) {
+        const ta = document.getElementById(taId);
+        if (!ta) return {ok: false, method: 'textarea-not-found'};
 
-    # Очищаем поле от возможных старых значений
-    try:
-        driver.execute_script(r"""
-        const ta = document.getElementById('edit-udk');
-        if (ta && ta.selectize) {
-            try { ta.selectize.clear(true); } catch(e) {}
+        function findInst() {
+            if (ta.selectize && (typeof ta.selectize.setValue === 'function' || typeof ta.selectize.addItem === 'function')) {
+                return ta.selectize;
+            }
+            if (ta.xselectize && (typeof ta.xselectize.setValue === 'function' || typeof ta.xselectize.addItem === 'function')) {
+                return ta.xselectize;
+            }
+            if (window.jQuery) {
+                const $ta = jQuery(ta);
+                const keys = ['selectize', 'xselectize', 'XSelectize', 'instance'];
+                for (const k of keys) {
+                    const d = $ta.data(k);
+                    if (!d) continue;
+                    if (typeof d.setValue === 'function' || typeof d.addItem === 'function') return d;
+                    if (d.selectize && (typeof d.selectize.setValue === 'function' || typeof d.selectize.addItem === 'function')) return d.selectize;
+                    if (d.instance && (typeof d.instance.setValue === 'function' || typeof d.instance.addItem === 'function')) return d.instance;
+                }
+                const all = $ta.data();
+                if (all) {
+                    for (const k in all) {
+                        const v = all[k];
+                        if (!v || typeof v !== 'object') continue;
+                        if (typeof v.setValue === 'function' || typeof v.addItem === 'function') return v;
+                        if (v.selectize && (typeof v.selectize.setValue === 'function' || typeof v.selectize.addItem === 'function')) return v.selectize;
+                        if (v.instance && (typeof v.instance.setValue === 'function' || typeof v.instance.addItem === 'function')) return v.instance;
+                    }
+                }
+                const $wrap = $ta.closest('.b-xselectize-element');
+                if ($wrap.length) {
+                    const wd = $wrap.data();
+                    if (wd) {
+                        for (const k in wd) {
+                            const v = wd[k];
+                            if (!v || typeof v !== 'object') continue;
+                            if (typeof v.setValue === 'function' || typeof v.addItem === 'function') return v;
+                            if (v.selectize && (typeof v.selectize.setValue === 'function' || typeof v.selectize.addItem === 'function')) return v.selectize;
+                        }
+                    }
+                }
+            }
+            if (window.XSelectize) {
+                try {
+                    if (typeof XSelectize.getInstance === 'function') {
+                        const i = XSelectize.getInstance(ta);
+                        if (i && (typeof i.setValue === 'function' || typeof i.addItem === 'function')) return i;
+                    }
+                    if (typeof XSelectize.get === 'function') {
+                        const i2 = XSelectize.get(ta);
+                        if (i2 && (typeof i2.setValue === 'function' || typeof i2.addItem === 'function')) return i2;
+                    }
+                } catch(e) {}
+            }
+            return null;
         }
-        """)
-    except Exception:
-        pass
+
+        const inst = findInst();
+        if (!inst) {
+            return {ok: false, method: 'instance-not-found'};
+        }
+
+        try {
+            if (!inst.options) inst.options = {};
+            codes.forEach(c => {
+                if (!inst.options[c]) {
+                    if (typeof inst.addOption === 'function') {
+                        inst.addOption({value: c, text: c});
+                    } else {
+                        inst.options[c] = {value: c, text: c};
+                    }
+                }
+            });
+            try {
+                if (typeof inst.clear === 'function') inst.clear(false);
+            } catch(e) {}
+            try {
+                if (typeof inst.setValue === 'function') {
+                    inst.setValue(codes, false);
+                } else if (typeof inst.addItem === 'function') {
+                    codes.forEach(c => {
+                        try { inst.addItem(c, false); } catch(e) {}
+                    });
+                }
+            } catch(e) {
+                if (typeof inst.addItem === 'function') {
+                    codes.forEach(c => {
+                        try { inst.addItem(c, false); } catch(e) {}
+                    });
+                }
+            }
+            if (typeof inst.refreshItems === 'function') inst.refreshItems();
+            if (typeof inst.refreshState === 'function') inst.refreshState();
+            if (typeof inst.updateOriginalInput === 'function') inst.updateOriginalInput();
+            ta.value = codes.join(', ');
+            ta.dispatchEvent(new Event('input', {bubbles: true}));
+            ta.dispatchEvent(new Event('change', {bubbles: true}));
+            if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+            return {ok: true, method: 'selectize-api'};
+        } catch(e) {
+            return {ok: false, method: 'selectize-api-error', error: String(e)};
+        }
+    })(arguments[0], arguments[1])
+    """, "edit-udk", udk_list)
+
+    if isinstance(res, dict) and res.get("ok"):
+        for code in udk_list:
+            log_cb(f"  • УДК {code} — добавлен через Selectize API")
+        return res
+
+    log_cb(f"  • Selectize API недоступен ({res.get('method') if isinstance(res, dict) else res}), пробую UI-ввод…")
 
     for code in udk_list:
         try:
             try:
-                el = driver.find_element(By.ID, input_id)
+                el = driver.find_element(By.ID, "edit-udk-selectized")
             except Exception:
                 el = find_visible_field(driver, "element-edit-udk")
-
             if el is None:
-                log_cb(f"  • УДК {code}: поле ввода не найдено")
                 break
-
             driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
             time.sleep(0.2)
             el.click()
-            time.sleep(0.2)
-
-            # Очистить текущий запрос
             try:
+                el.clear()
+            except Exception:
                 el.send_keys(Keys.CONTROL, "a")
                 el.send_keys(Keys.DELETE)
-            except Exception:
-                pass
-
-            # Вводим посимвольно, чтобы Selectize точно запустил автодополнение
-            for ch in code:
-                el.send_keys(ch)
-                time.sleep(0.08)
-
-            chosen = False
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
-                opts = driver.find_elements(
-                    By.CSS_SELECTOR,
-                    "#element-edit-udk .selectize-dropdown-content .option, "
-                    ".selectize-dropdown .option, "
-                    "[role='option']"
-                )
-                for opt in opts:
-                    try:
-                        if not opt.is_displayed():
-                            continue
-                        text = (opt.text or "").strip()
-                        if code in text:
-                            opt.click()
-                            chosen = True
-                            break
-                    except Exception:
-                        continue
-                if chosen:
-                    break
-                time.sleep(0.25)
-
-            if chosen:
+            el.send_keys(code)
+            time.sleep(1.5)
+            if try_select_suggestion(driver, code):
                 log_cb(f"  • УДК {code} — выбран из подсказок")
             else:
-                log_cb(f"  • УДК {code} — подсказка не появилась, добавлю через API Selectize")
-
+                log_cb(f"  • УДК {code} — подсказка не найдена")
             time.sleep(0.3)
         except Exception as e:
             log_cb(f"  • УДК {code}: {e}")
 
-    # Финальная синхронизация через Selectize API / textarea
-    res = driver.execute_script(r"""
-    return (function(taId, codes) {
+    # Последний fallback: визуальные теги + textarea
+    driver.execute_script(r"""
+    (function(taId, codes) {
         const ta = document.getElementById(taId);
-        if (!ta) return {ok: false, reason: 'textarea-not-found'};
-
-        let cur = (ta.value || '').trim();
-        const hasAll = codes.every(c => cur.includes(c));
-
-        if (!hasAll) {
-            const sel = ta.selectize;
-            if (sel) {
-                try {
-                    codes.forEach(c => {
-                        if (!sel.options || !sel.options[c]) {
-                            if (typeof sel.addOption === 'function') {
-                                sel.addOption({value: c, text: c});
-                            }
-                        }
-                    });
-                    if (typeof sel.setValue === 'function') {
-                        sel.setValue(codes, false);
-                    } else {
-                        codes.forEach(c => {
-                            try { sel.addItem(c, false); } catch(e) {}
-                        });
-                    }
-                    if (typeof sel.refreshItems === 'function') sel.refreshItems();
-                    if (typeof sel.refreshState === 'function') sel.refreshState();
-                    if (typeof sel.updateOriginalInput === 'function') sel.updateOriginalInput();
-                } catch(e) {}
-            }
-            if (!ta.value || !codes.every(c => (ta.value || '').includes(c))) {
-                ta.value = codes.join(', ');
-            }
-            ta.dispatchEvent(new Event('input', {bubbles: true}));
-            ta.dispatchEvent(new Event('change', {bubbles: true}));
-            ta.dispatchEvent(new Event('blur', {bubbles: true}));
-            if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
+        if (!ta) return;
+        const wrap = ta.closest('.form-item') ? ta.closest('.form-item').querySelector('.selectize-input') : null;
+        if (wrap) {
+            wrap.querySelectorAll('.item').forEach(n => n.remove());
+            codes.forEach(c => {
+                const item = document.createElement('div');
+                item.className = 'item';
+                item.setAttribute('data-value', c);
+                item.textContent = c;
+                wrap.insertBefore(item, wrap.firstChild);
+            });
         }
-        return {ok: true, value: ta.value};
+        ta.value = codes.join(', ');
+        ta.dispatchEvent(new Event('input', {bubbles: true}));
+        ta.dispatchEvent(new Event('change', {bubbles: true}));
+        if (window.jQuery) { try { jQuery(ta).trigger('change'); } catch(e) {} }
     })(arguments[0], arguments[1])
-    """, ta_id, udk_list)
+    """, "edit-udk", udk_list)
 
-    return res
+    return {"ok": True, "method": "ui-or-dom-fallback"}
 
 
 # ============================================================
@@ -641,7 +660,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Год публикации: {e}")
 
-        # Аннотация (Toast UI)
+        # Аннотация
         try:
             abs_val = (data.get("abstract") or "").strip()
             if abs_val:
@@ -769,7 +788,7 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
         except Exception as e:
             log_cb(f"⚠ Ключевые фразы: {e}")
 
-        # Рубрики УДК (Selectize.js)
+        # Рубрики УДК
         try:
             udk_list = [u for u in (data.get("udk_list") or data.get("udc") or []) if u]
             if udk_list:
