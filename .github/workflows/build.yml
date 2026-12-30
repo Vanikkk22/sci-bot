@@ -1,9 +1,13 @@
-name: Build Windows EXE
+name: Build and Release Windows EXE
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -51,9 +55,35 @@ jobs:
             --collect-all pdfminer ^
             app.py
 
-      - name: Upload EXE as artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: SCI_Bot_windows
           path: dist/SCI_Bot.exe
           if-no-files-found: error
+
+      - name: Read APP_VERSION
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path app.py -Pattern 'APP_VERSION\s*=\s*"([^"]+)"'
+          if ($m) {
+            $v = $m.Matches[0].Groups[1].Value
+            "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "Version: $v"
+          } else {
+            Write-Host "APP_VERSION not found"
+          }
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.version != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          files: dist/SCI_Bot.exe
+          make_latest: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
