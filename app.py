@@ -2,13 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 SCI Bot — загрузка научной статьи на sci.ru (форма «Загрузка статьи: шаг 2»).
+Автообновление через GitHub Releases.
 """
 
 import json
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 
@@ -29,8 +34,110 @@ from webdriver_manager.chrome import ChromeDriverManager
 import llm_extract
 
 
+# ============================================================
+# ВЕРСИЯ И АВТООБНОВЛЕНИЕ
+# ============================================================
+APP_VERSION = "1.2.0"
+GITHUB_REPO = "Vanikkk22/sci-bot"
+UPDATE_ASSET_NAME = "SCI_Bot.exe"
+
 SETTINGS_FILE = Path.home() / ".sci_bot_settings.json"
 PROFILE_DIR = Path.home() / ".sci_bot_chrome_profile"
+
+
+def _version_tuple(v: str):
+    parts = re.findall(r"\d+", (v or "").lstrip("vV"))
+    return tuple(int(x) for x in parts) if parts else (0,)
+
+
+def get_current_exe_path():
+    if getattr(sys, "frozen", False):
+        try:
+            return Path(sys.executable).resolve()
+        except Exception:
+            return None
+    return None
+
+
+def fetch_latest_release():
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"SCI-Bot/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    tag = (data.get("tag_name") or "").strip()
+    body = data.get("body") or ""
+    asset_url = None
+    for a in data.get("assets") or []:
+        if (a.get("name") or "") == UPDATE_ASSET_NAME:
+            asset_url = a.get("browser_download_url")
+            break
+    if not asset_url:
+        for a in data.get("assets") or []:
+            if (a.get("name") or "").lower().endswith(".exe"):
+                asset_url = a.get("browser_download_url")
+                break
+    return tag, asset_url, body
+
+
+def download_file(url: str, dest: Path):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"SCI-Bot/{APP_VERSION}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+    except Exception:
+        try:
+            if dest.exists():
+                dest.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def perform_self_update(new_exe: Path, current_exe: Path, log_cb) -> bool:
+    old_exe = current_exe.with_name(current_exe.stem + "_old" + current_exe.suffix)
+    try:
+        if old_exe.exists():
+            try:
+                old_exe.unlink()
+            except Exception:
+                pass
+        os.replace(current_exe, old_exe)     # переименовать работающий exe можно
+        os.replace(new_exe, current_exe)     # на его место — новый файл
+        subprocess.Popen([str(current_exe)], cwd=str(current_exe.parent))
+        return True
+    except Exception as e:
+        log_cb(f"⚠ Не удалось заменить exe: {e}")
+        try:
+            if not current_exe.exists() and old_exe.exists():
+                os.replace(old_exe, current_exe)
+        except Exception:
+            pass
+        return False
+
+
+def cleanup_old_exe():
+    exe = get_current_exe_path()
+    if not exe:
+        return
+    old = exe.with_name(exe.stem + "_old" + exe.suffix)
+    if old.exists():
+        try:
+            time.sleep(0.3)
+            old.unlink()
+        except Exception:
+            pass
 
 
 # ============================================================
@@ -1015,11 +1122,13 @@ def fill_site(url: str, data: dict, log_cb, done_cb):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("SCI Bot — загрузка статьи")
+        self.title(f"SCI Bot — загрузка статьи (v{APP_VERSION})")
         self.geometry("820x700")
         self.minsize(640, 480)
         self.settings = load_settings()
         self.llm_settings = load_llm_settings()
+
+        threading.Thread(target=cleanup_old_exe, daemon=True).start()
 
         tk.Label(self, text="PDF статьи:").pack(anchor="w", padx=10, pady=(10, 0))
         frm = tk.Frame(self)
@@ -1035,6 +1144,7 @@ class App(tk.Tk):
         row = tk.Frame(self)
         row.pack(fill="x", padx=10, pady=(8, 0))
         tk.Button(row, text="⚙ Настройки ИИ", command=self.open_llm_settings).pack(side="left")
+        tk.Button(row, text="🔄 Проверить обновления", command=self.check_updates_manual).pack(side="left", padx=(8, 0))
         self.llm_label = tk.Label(row, text="", fg="#555")
         self.llm_label.pack(side="left", padx=10)
         self._update_llm_label()
@@ -1053,6 +1163,76 @@ class App(tk.Tk):
         )
         self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+        self.after(1500, self._auto_check_updates)
+
+    # -------- автообновление --------
+    def _auto_check_updates(self):
+        if not getattr(sys, "frozen", False):
+            return
+        threading.Thread(target=self._check_updates_bg, args=(False,), daemon=True).start()
+
+    def check_updates_manual(self):
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo("Обновление", "Запущено из исходников — автообновление доступно только для .exe.")
+            return
+        threading.Thread(target=self._check_updates_bg, args=(True,), daemon=True).start()
+
+    def _check_updates_bg(self, manual: bool):
+        try:
+            tag, url, body = fetch_latest_release()
+        except Exception as e:
+            if manual:
+                self.after(0, lambda: messagebox.showerror("Обновление", f"Не удалось проверить обновления:\n{e}"))
+            return
+        if not tag or not url:
+            if manual:
+                self.after(0, lambda: messagebox.showinfo("Обновление", "Релизы с файлом не найдены."))
+            return
+        if _version_tuple(tag) > _version_tuple(APP_VERSION):
+            self.after(0, lambda: self._prompt_update(tag, url, body))
+        elif manual:
+            self.after(0, lambda: messagebox.showinfo("Обновление", f"У вас последняя версия ({APP_VERSION})."))
+
+    def _prompt_update(self, latest_tag, url, body):
+        text = f"Доступна новая версия: {latest_tag}\nУ вас: {APP_VERSION}\n\n"
+        if body:
+            text += body[:800] + "\n\n"
+        text += "Скачать и установить сейчас? Программа перезапустится."
+        if not messagebox.askyesno("Обновление", text):
+            return
+        self.btn.config(state="disabled")
+        threading.Thread(target=self._download_and_apply, args=(url,), daemon=True).start()
+
+    def _download_and_apply(self, url):
+        current = get_current_exe_path()
+        if current is None:
+            self.after(0, lambda: messagebox.showerror("Обновление", "Текущий exe не найден."))
+            self.after(0, lambda: self.btn.config(state="normal"))
+            return
+        new_exe = current.with_name(current.stem + "_new" + current.suffix)
+        try:
+            self.log_write("⬇ Скачиваю обновление…")
+            download_file(url, new_exe)
+            self.log_write(f"Скачано: {new_exe.name} ({new_exe.stat().st_size // 1024} КБ)")
+            ok = perform_self_update(new_exe, current, self.log_write)
+            if ok:
+                self.log_write("✅ Перезапускаю новую версию…")
+                self.after(500, self._exit_for_update)
+            else:
+                self.log_write("⚠ Автообновление не удалось — скачайте exe вручную с GitHub Releases.")
+                self.after(0, lambda: self.btn.config(state="normal"))
+        except Exception as e:
+            self.log_write(f"⚠ Ошибка обновления: {e}")
+            self.after(0, lambda: self.btn.config(state="normal"))
+
+    def _exit_for_update(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+    # -------- остальное --------
     def _update_llm_label(self):
         if self.llm_settings.get("llm_enabled") and self.llm_settings.get("llm_api_key"):
             self.llm_label.config(
